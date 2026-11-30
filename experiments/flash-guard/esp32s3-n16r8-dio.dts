@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "arduino-nano-esp32-wifi-iram.dts"
+#include "nano-flash-partitions.dtsi"
 
 / {
 	model = "Espressif ESP32-S3 N16R8";

@@ -74,6 +74,77 @@ network configuration. `--parts --erase` resets both, writing `home.jffs2`
 when the directory has one. Missing files, invalid sizes or inconsistent
 partition layouts stop the script before any esptool invocation.
 
+## Nano ST7789 with SPI2 DMA
+
+From the cached build container, use a disposable copy of the prepared Nano
+flash-root kernel tree with the external DTB and native NOR patches applied.
+
+```sh
+bash build/build-nano-dtb-kernel.sh --st7789 PREPARED_KERNEL_DIR ARTIFACT_DIR
+```
+
+This selects the 240×240 panel on SPI2 in mode 3 with an effective 13.33 MHz
+clock. The controller's `espressif,psram-tx-only` device-tree property
+requires PSRAM GDMA for every panel write. Aligned pixel buffers go
+directly to GDMA. Short commands and unaligned payloads use a cache-aligned
+PSRAM buffer. The two link descriptors occupy a 32-byte internal SRAM
+range. Check `dma_psram_status` for `strict=1`, successful chunks, staged
+chunks, and errors. A failed transaction stays in PSRAM mode.
+The SPI DMA transfer and each guarded NOR command share an MSPI lock.
+This lets DMA finish before NOR suspends the caches, then releases the bus
+after cache restoration. Manual PSRAM writebacks mask local interrupts and
+freeze the shared D-cache during the writeback, per the ESP32-S3 CACHE-126
+workaround. The kernel build checks that the critical sequence is linked in
+internal IRAM and performs register-only accesses to the cache controller.
+
+fbtft stages sixteen RGB565 scanlines per transfer and queues two GDMA
+descriptors per full chunk. The profile enables `dir.sysfs_drop_dentries`
+to limit retained VFS objects and omits ext4 and the boot logo to fit the
+Linux partition.
+[Panel wiring](../README.md#enabling-spi2-and-the-displays) · [ESP32-S3 TRM, §3.4](https://documentation.espressif.com/esp32-s3_technical_reference_manual_en.pdf) · [Pinned ESP-IDF SPI HAL](https://github.com/espressif/esp-idf/blob/24394052fcc462fe27935b4cf15ea1f3e98549c1/components/hal/spi_hal_iram.c)
+
+On a Nano already running the matching flash-root firmware with the external
+DTB slot and Linux SRAM reservations, update the DTB and kernel together in
+ROM download mode. Hold BOOT, tap RST, then release BOOT. Use these offsets
+with the Nano external-DTB flash layout.
+
+```sh
+esptool --chip esp32s3 --port PORT --before no_reset write_flash \
+    0x9000 ARTIFACT_DIR/board.dtb 0x140000 ARTIFACT_DIR/xipImage
+```
+
+Copy `ARTIFACT_DIR/fbdemo` to the board, make it executable, and run these
+checks from the UART shell as root.
+
+```sh
+cat /sys/class/graphics/fb0/virtual_size /sys/class/graphics/fb0/bits_per_pixel
+printf 'ST7789 console\n' > /dev/tty1
+cat /sys/class/spi_master/spi*/dma_status
+./fbdemo -f 10 -s 5
+sleep 1
+cat /sys/class/spi_master/spi*/dma_status
+```
+
+Expect `240,240`, `16`, visible text and gears, and restoration of the text
+console when the demo exits. For hardware DMA acceptance, check that `mode=dma`
+persists, `chunks` and `bytes` increase during drawing, and `errors` stays at
+zero. The app reports framebuffer write rate. Use the DMA counter delta to
+measure bytes actually sent by GDMA.
+
+To time a redraw, sample `/sys/class/spi_master/spi0/dma_timing` before and
+after it. `sck_hz` is the clock rate set by the driver. The other values are
+cumulative microseconds spent preparing the transfer, priming the FIFO,
+waiting for the SPI interrupt, and checking DMA completion.
+
+For an interactive login on the panel with a USB keyboard, add the tty1 getty
+to the rootfs `/etc/inittab` with `build/configure-consoles.py` before packing
+the filesystem.
+
+For your own app, query the mode and stride with `FBIOGET_VSCREENINFO` and
+`FBIOGET_FSCREENINFO`. Write RGB565 pixels with `lseek()` and `write()`. Switch
+the foreground VT to `KD_GRAPHICS` while drawing and restore its previous
+mode on exit. [Example app](../new-files/board/espressif/esp32s3/fbtest/fbdemo.c)
+
 ## Continuous integration
 
 `.github/workflows/image.yml` is manual and runs the whole thing. Start it from

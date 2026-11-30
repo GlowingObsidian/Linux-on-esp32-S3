@@ -12,9 +12,15 @@ import json
 import re
 import struct
 
+from nano_flash_layout import ERASE_BYTES, FLASH_BASE, FLASH_BYTES, read_layout
+
 p = argparse.ArgumentParser(description=__doc__)
 p.add_argument('artifacts', type=Path)
-b = p.parse_args().artifacts
+args = p.parse_args()
+b = args.artifacts
+protected, writable = read_layout()
+etc_start, _ = writable['etc']
+scratch = FLASH_BYTES - ERASE_BYTES
 symbols = {v[2]: int(v[0], 16) for line in (b/'System.map').read_text().splitlines()
            if len(v := line.split()) >= 3}
 start = symbols['esp32s3_nor_blob_start']
@@ -23,13 +29,20 @@ end = symbols['esp32s3_nor_blob_end']
 elf = (b/'vmlinux').read_bytes()
 ph = struct.unpack_from('<I', elf, 28)[0]
 psz, count = struct.unpack_from('<HH', elf, 42)
+image_path = b/'xipImage'
+if not image_path.is_file():
+    image_path = b/'linux.bin'
+image = image_path.read_bytes()
+load_address = FLASH_BASE + protected['linux'][0]
+assert 0 < len(image) <= protected['linux'][1], ('kernel exceeds Linux slot', len(image))
 blob = None
 for n in range(count):
-    typ, off, va, pa, fs, ms, flags, align = struct.unpack_from('<8I', elf, ph+n*psz)
-    if typ == 1 and va <= start and end <= va+fs:
+    typ, off, va, _, fs, _, _, _ = struct.unpack_from('<8I', elf, ph+n*psz)
+    if typ == 1 and va <= start < end <= va+fs:
         blob = elf[off+start-va:off+end-va]
+        break
 assert blob and 0 < len(blob) <= 0xf00
-assert (b/'linux.bin').read_bytes()[start-0x42140000:end-0x42140000] == blob
+assert image[start-load_address:end-load_address] == blob
 ins = {}
 for line in (b/'nor-template.dis').read_text().splitlines():
     m = re.match(r'\s*([0-9a-f]+):\s+([0-9a-f]{4,8})\s+(\S+)\s*(.*)', line)
@@ -167,12 +180,16 @@ class Model:
             else: self.sr1 |= 2
         elif command == 0x03:
             assert addr == self.address
+            assert any(start <= addr and addr + ri <= start + size
+                       for start, size in writable.values()), ('read outside writable partitions', hex(addr))
             for i in range((ri+3)//4):
                 self.mm[SPI1+0x58+4*i] = sum(self.flash.get(addr+4*i+k,255) << (8*k) for k in range(4))
         else:
             assert self.sr1 & 3 == 2 and not self.sr1 & 0x7c and not self.sr2 & 0xc0
             assert addr == self.address
-            assert 0xd0000 <= addr < 0x140000 or 0xc00000 <= addr < 0x1000000
+            size = ERASE_BYTES if command == 0xd8 else wo
+            assert any(start <= addr and addr + size <= start + capacity
+                       for start, capacity in writable.values()), ('write outside writable partitions', hex(addr))
             if command == 0xd8:
                 assert addr & 0xffff == 0
                 self.flash = {a:v for a,v in self.flash.items() if not addr <= a < addr+0x10000}
@@ -280,24 +297,35 @@ def check(name, expected=0, preflight=None, **kw):
             assert bytes(m.flash[m.address+i] for i in range(m.length)) == bytes(m.ram[TASK-BASE+48:TASK-BASE+48+m.length])
         if m.op==2:
             assert bytes(m.ram[TASK-BASE+48:TASK-BASE+48+m.length]) == bytes((37*i)&255 for i in range(m.length))
-    elif expected==5: assert 0x02 not in m.commands and 0xd8 not in m.commands and not m.syncs
+    elif expected==5: assert not {0x02, 0x03, 0xd8}.intersection(m.commands) and not m.syncs
     cases.append(dict(case=name,result=result,commands=len(m.commands),cache_syncs=len(m.syncs)))
 
 check('jedec-read-only')
 check('unsupported-jedec-identification',jedec=0xaa4018)
 check('gd25q128-identification',jedec=0xc84018)
 for op in (2,3,4):
-    for address in (0xd0000,0xff0000):
+    for address in (etc_start,scratch):
         check(f'gd25q128-op{op}-{address:x}',op=op,address=address,length=64 if op!=4 else 0,jedec=0xc84018)
 for sr1,sr2 in ((4,2),(0x40,2),(0,0x42),(0,0x82)):
     check(f'gd25q128-protected-{sr1:x}-{sr2:x}',5,op=3,address=0xff0000,length=64,sr1=sr1,sr2=sr2,jedec=0xc84018)
 for op in (2,3,4):
-    for addr in (0xd0000,0x130000,0xc00000,0xff0000):
-        for dc in (0,1,2): check(f'op{op}-{addr:x}-d{dc}',op=op,address=addr+(1 if op!=4 else 0),length=63 if op!=4 else 0,dc_line=dc,ic_line=dc&1)
-for addr,length in ((0,1),(0xcffff,1),(0x13ffff,2),(0x140000,1),(0xb3ffff,1),(0xffffff,2),(0xffffffff,64)):
+    for part_start, capacity in writable.values():
+        for addr in (part_start, part_start + capacity - ERASE_BYTES):
+            for dc in (0,1,2):
+                check(f'op{op}-{addr:x}-d{dc}',op=op,address=addr+(1 if op!=4 else 0),
+                      length=63 if op!=4 else 0,dc_line=dc,ic_line=dc&1)
+
+    # Check every erase block of the protected ranges, including the former
+    # /home offset inside the current cramfs, using the actual linked code.
+    for name, (part_start, capacity) in protected.items():
+        for addr in range(part_start & -ERASE_BYTES, part_start + capacity, ERASE_BYTES):
+            check(f'protected-{name}-op{op}-{addr:x}',5,op=op,address=addr,length=1 if op!=4 else 0)
+
+linux_start, _ = protected['linux']
+for addr,length in ((0,1),(etc_start-1,1),(linux_start-1,2),(FLASH_BYTES-1,2),(0xffffffff,64)):
     check(f'allowlist-{addr:x}-{length}',5,op=3,address=addr,length=length)
-for length in (0,65,0xffffffff): check(f'bad-length-{length}',5,op=3,address=0xd0000,length=length)
-check('page-crossing',5,op=3,address=0xd00f0,length=64)
+for length in (0,65,0xffffffff): check(f'bad-length-{length}',5,op=3,address=etc_start,length=length)
+check('page-crossing',5,op=3,address=etc_start+0xf0,length=64)
 check('unaligned-erase',5,op=4,address=0xff0001)
 check('unsupported-chip-write',5,op=3,address=0xd0000,length=64,jedec=0xaa4018)
 for op in (0,5): check(f'bad-op-{op}',5,op=op)

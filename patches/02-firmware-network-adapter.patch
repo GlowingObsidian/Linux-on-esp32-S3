@@ -993,9 +993,12 @@ deleted file mode 100644
 diff --git a/esp_hosted_ng/esp/esp_driver/network_adapter/main/linux_boot.c b/esp_hosted_ng/esp/esp_driver/network_adapter/main/linux_boot.c
 --- a/esp_hosted_ng/esp/esp_driver/network_adapter/main/linux_boot.c
 +++ b/esp_hosted_ng/esp/esp_driver/network_adapter/main/linux_boot.c
-@@ -7,14 +7,22 @@
+@@ -6,15 +6,27 @@
+    software is distributed on an "AS IS" BASIS, WITHOUT WARRANTIES OR
     CONDITIONS OF ANY KIND, either express or implied.
  */
++#include <stdbool.h>
++#include <stddef.h>
  #include <stdio.h>
 +#include <stdlib.h>
  #include <string.h>
@@ -1010,17 +1013,21 @@ diff --git a/esp_hosted_ng/esp/esp_driver/network_adapter/main/linux_boot.c b/es
 +#include "esp_timer.h"
 +#include "hal/wdt_hal.h"
 +#if CONFIG_IDF_TARGET_ESP32S3
++#include "esp_flash.h"
 +#include "hal/systimer_ll.h"
++#include "heap_memory_layout.h"
 +#include "soc/soc_caps.h"
 +#endif
 +#include "soc/timer_group_struct.h"
  #include "bootparam.h"
  #include "linux_ll.h"
  
-@@ -32,28 +40,6 @@
+@@ -30,75 +42,262 @@
+ 	return part;
+ }
  
- #define CMDLINE_MAX 260
- 
+-#define CMDLINE_MAX 260
+-
 -#ifdef CONFIG_LINUX_COMMAND_LINE
 -static void parse_cmdline(const void *ptr, uint32_t size, struct bp_tag tag[])
 -{
@@ -1038,15 +1045,135 @@ diff --git a/esp_hosted_ng/esp/esp_driver/network_adapter/main/linux_boot.c b/es
 -			tag[1].id = BP_TAG_COMMAND_LINE;
 -			cmdline[rd] = 0;
 -			ESP_LOGI(__func__, "found /etc/cmdline [%d] = '%s'\n", rd, cmdline);
--		}
++static char IRAM_ATTR space_for_vectors[4096] __attribute__((aligned(4096)));
++
++#if CONFIG_IDF_TARGET_ESP32S3
++/* Linux uses these SRAM ranges after the jump. Keep IDF heap objects,
++ * including task data still used by ROM libc callbacks, out of them. */
++SOC_RESERVE_MEMORY_REGION(0x3fca0000, 0x3fcb0000, linux_wifi_iram);
++SOC_RESERVE_MEMORY_REGION(0x3fcc7000, 0x3fcca000, linux_flash_guard);
++SOC_RESERVE_MEMORY_REGION(0x3fccc700, 0x3fcdc700, linux_wifi_sram);
++
++/* Four flash sectors between the ESP-IDF table and the factory app. */
++#define BOOT_DTB_OFFSET 0x9000
++#define BOOT_DTB_BYTES  0x4000
++
++/* Internal DRAM stays mapped across init_linux_mmap(). Xtensa Linux copies
++ * the supplied tree before starting the second CPU or probing its devices. */
++static uint8_t boot_dtb[BOOT_DTB_BYTES] __attribute__((aligned(8)));
++
++static uint32_t fdt_word(const uint8_t *p)
++{
++	return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) |
++	       ((uint32_t)p[2] << 8) | p[3];
++}
++
++static bool boot_dtb_valid(void)
++{
++	enum { FDT_BEGIN_NODE = 1, FDT_END_NODE, FDT_PROP, FDT_NOP, FDT_END = 9 };
++	static const uint8_t end_reservations[16];
++	const uint8_t *blob = boot_dtb;
++	uint32_t total = fdt_word(blob + offsetof(struct fdt_header, totalsize));
++	uint32_t version = fdt_word(blob + offsetof(struct fdt_header, version));
++	uint32_t compat = fdt_word(blob + offsetof(struct fdt_header, last_comp_version));
++	uint32_t reservations = fdt_word(blob + offsetof(struct fdt_header, off_mem_rsvmap));
++	uint32_t structure = fdt_word(blob + offsetof(struct fdt_header, off_dt_struct));
++	uint32_t strings = fdt_word(blob + offsetof(struct fdt_header, off_dt_strings));
++	uint32_t struct_bytes = fdt_word(blob + offsetof(struct fdt_header, size_dt_struct));
++	uint32_t string_bytes = fdt_word(blob + offsetof(struct fdt_header, size_dt_strings));
++	uint32_t depth = 0;
++	bool root_seen = false;
++
++	if (fdt_word(blob) != 0xd00dfeed || total < sizeof(struct fdt_header) ||
++	    total > sizeof(boot_dtb) || version < 17 || compat > 17)
++		return false;
++
++	if (reservations < sizeof(struct fdt_header) || reservations % 8 ||
++	    (structure | struct_bytes) % 4 ||
++	    reservations > structure || structure > strings || strings > total ||
++	    struct_bytes > strings - structure || string_bytes > total - strings)
++		return false;
++
++	while (structure - reservations >= sizeof(end_reservations) &&
++	       memcmp(blob + reservations, end_reservations, sizeof(end_reservations)))
++		reservations += sizeof(end_reservations);
++	if (structure - reservations < sizeof(end_reservations))
++		return false;
++
++	const uint8_t *cursor = blob + structure;
++	const uint8_t *end = cursor + struct_bytes;
++
++	while (cursor < end) {
++		uint32_t token = fdt_word(cursor);
++		cursor += 4;
++
++		switch (token) {
++		case FDT_BEGIN_NODE: {
++			const uint8_t *terminator = memchr(cursor, 0, end - cursor);
++			if (!terminator)
++				return false;
++			if (!depth && (root_seen || terminator != cursor))
++				return false;
++			root_seen = true;
++			depth++;
++			cursor += ((terminator - cursor) + 4) & ~3U;
++			break;
+ 		}
 -	}
 -}
 -#endif
 -
- static char IRAM_ATTR space_for_vectors[4096] __attribute__((aligned(4096)));
+-static char IRAM_ATTR space_for_vectors[4096] __attribute__((aligned(4096)));
+-
+-#define N_TAGS (3 + CMDLINE_MAX / sizeof(struct bp_tag))
++		case FDT_END_NODE:
++			if (!depth)
++				return false;
++			depth--;
++			break;
++		case FDT_PROP: {
++			if (!depth || end - cursor < 8)
++				return false;
++			uint32_t length = fdt_word(cursor);
++			uint32_t name = fdt_word(cursor + 4);
++			cursor += 8;
++
++			if (length > (uint32_t)(end - cursor) || name >= string_bytes ||
++			    !memchr(blob + strings + name, 0, string_bytes - name))
++				return false;
++			cursor += (length + 3) & ~3U;
++			break;
++		}
++		case FDT_NOP:
++			break;
++		case FDT_END:
++			return root_seen && !depth && cursor == end;
++		default:
++			return false;
++		}
++	}
++	return false;
++}
++
++static bool load_boot_dtb(void)
++{
++	return esp_flash_read(NULL, boot_dtb, BOOT_DTB_OFFSET, sizeof(boot_dtb)) == ESP_OK &&
++	       boot_dtb_valid();
++}
++#endif
  
- #define N_TAGS (3 + CMDLINE_MAX / sizeof(struct bp_tag))
-@@ -68,37 +54,134 @@
+ static void map_flash_and_go(void)
+ {
+-	struct bp_tag tag[N_TAGS] = {
++	_Static_assert(sizeof(struct bp_tag) == sizeof(uint32_t), "Xtensa boot tag header size");
++	/* Linux relocates its SRAM sections before it reads the tags. */
++	static struct bp_tag tag[4] = {
+ 		[0] = {.id = BP_TAG_FIRST},
+-		[1] = {.id = BP_TAG_LAST, .size = CMDLINE_MAX},
+-		[N_TAGS - 1] = {.id = BP_TAG_LAST},
++		[1] = {.id = BP_TAG_LAST},
++		[3] = {.id = BP_TAG_LAST},
+ 	};
  	const esp_partition_t *part;
  	const uint8_t *flash_base = (void *)0x42000000;
  	const void *linux = NULL;
@@ -1058,6 +1185,17 @@ diff --git a/esp_hosted_ng/esp/esp_driver/network_adapter/main/linux_boot.c b/es
 +	if (!part)
 +		abort();
 +	linux = flash_base + part->address;
++
++#if CONFIG_IDF_TARGET_ESP32S3
++	/* Finish flash reads before stopping the IDF timers and remapping flash. */
++	if (load_boot_dtb()) {
++		uint32_t address = (uintptr_t)boot_dtb;
++		tag[1].id = BP_TAG_FDT;
++		tag[1].size = sizeof(address);
++		memcpy(&tag[2], &address, sizeof(address));
++		esp_rom_printf("linux dtb = %p\n", boot_dtb);
++	}
++#endif
 +
 +	/*
 +	 * Everything from here to the jump is the last thing IDF does.
@@ -1143,14 +1281,7 @@ diff --git a/esp_hosted_ng/esp/esp_driver/network_adapter/main/linux_boot.c b/es
 +			     "rsync" ::: "a2", "a3", "memory");
  
  	init_linux_mmap();
-+#ifdef CONFIG_LINUX_COMMAND_LINE
-+	/* Linux mounts its own writable /etc. The handoff does not read it;
-+	 * the kernel command line comes from the device tree's bootargs.
-+	 * The tag array keeps its default, with no command-line override. */
-+#endif
-+	esp_rom_printf("linux ptr = %p\n", linux);
-+	esp_rom_printf("vectors ptr = %p\n", space_for_vectors);
- 
+-
 -	part = find_partition("linux");
 -	if (part) {
 -		linux = flash_base + part->address;
@@ -1173,17 +1304,17 @@ diff --git a/esp_hosted_ng/esp/esp_driver/network_adapter/main/linux_boot.c b/es
 -
 -static void linux_task(void *p)
 -{
--	map_flash_and_go();
--	esp_restart();
++	esp_rom_printf("linux ptr = %p\n", linux);
++	esp_rom_printf("vectors ptr = %p\n", space_for_vectors);
++
 +	/* Publish the boot tags and MMU stores before the non-returning jump. */
 +	asm volatile ("memw ; mov a2, %1 ; jx %0" :: "r"(linux), "r"(tag)
 +		      : "a2", "memory");
 +	__builtin_unreachable();
- }
- 
- void linux_boot(void)
- {
--	xTaskCreatePinnedToCore(linux_task, "linux_task", 4096, NULL, 5, NULL, 1);
++}
++
++void linux_boot(void)
++{
 +	/*
 +	 * Called directly, not from a task.
 +	 *
@@ -1205,8 +1336,15 @@ diff --git a/esp_hosted_ng/esp/esp_driver/network_adapter/main/linux_boot.c b/es
 +	 * Linux SMP head.S uses PRID to distinguish CPU0 from the secondary
 +	 * entry. Linux releases CPU1 itself after its vectors and state exist.
 +	 */
-+	map_flash_and_go();
- }
+ 	map_flash_and_go();
+-	esp_restart();
+-}
+-
+-void linux_boot(void)
+-{
+-	xTaskCreatePinnedToCore(linux_task, "linux_task", 4096, NULL, 5, NULL, 1);
+-}
++}
 diff --git a/esp_hosted_ng/esp/esp_driver/network_adapter/main/linux_flash.c b/esp_hosted_ng/esp/esp_driver/network_adapter/main/linux_flash.c
 deleted file mode 100644
 --- a/esp_hosted_ng/esp/esp_driver/network_adapter/main/linux_flash.c

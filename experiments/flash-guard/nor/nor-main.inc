@@ -322,6 +322,49 @@ static void fn_unregister(void *data)
 	mtd_device_unregister(&part[0].mtd);
 }
 
+/* These ranges also bound the separate cache-off SPI1 command routine. */
+static const struct {
+	const char *name;
+	u32 offset, size;
+} fn_layout[] = {
+	{ "etc", FN_ETC_BASE, FN_ETC_BYTES },
+	{ "home", FN_HOME_BASE, FN_HOME_BYTES },
+};
+
+static bool fn_layout_valid(void)
+{
+	struct device_node *parts __free(device_node) =
+		of_find_node_by_path("/soc/flash@42000000/partitions");
+	bool rootfs = false;
+
+	if (!parts || !of_device_is_compatible(parts, "fixed-partitions"))
+		return false;
+
+	for_each_child_of_node_scoped(parts, partition) {
+		const char *label;
+		u32 reg[2], end;
+		unsigned int i;
+
+		if (of_property_count_u32_elems(partition, "reg") != 2 ||
+		    of_property_read_u32_array(partition, "reg", reg, 2) ||
+		    !reg[1] || reg[0] >= BIT(24) || reg[1] > BIT(24) - reg[0])
+			return false;
+		end = reg[0] + reg[1];
+
+		for (i = 0; i < ARRAY_SIZE(fn_layout); i++) {
+			u32 start = fn_layout[i].offset;
+
+			if (start < end && reg[0] < start + fn_layout[i].size)
+				return false;
+		}
+
+		if (!of_property_read_string(partition, "label", &label) &&
+		    !strcmp(label, "rootfs"))
+			rootfs = true;
+	}
+	return rootfs;
+}
+
 static int fn_probe(struct platform_device *pdev, struct fg_device *fg)
 {
 	struct resource *res = platform_get_resource(pdev, IORESOURCE_MEM, 1);
@@ -331,6 +374,9 @@ static int fn_probe(struct platform_device *pdev, struct fg_device *fg)
 	static_assert(FN_TASK + sizeof(struct fn_task) <= FN_BYTES);
 	if (!res || res->start != FN_BASE || resource_size(res) != FN_BYTES)
 		return -EINVAL;
+	if (!fn_layout_valid())
+		return dev_err_probe(&pdev->dev, -EINVAL,
+				     "native NOR overlaps or cannot validate live flash partitions\n");
 	fg->nor = devm_ioremap_resource(&pdev->dev, res);
 	if (IS_ERR(fg->nor))
 		return PTR_ERR(fg->nor);
@@ -344,16 +390,16 @@ static int fn_probe(struct platform_device *pdev, struct fg_device *fg)
 			return -EIO;
 	asm volatile("memw\n\tisync" ::: "memory");
 	memset_io(fg->nor + FN_TASK, 0, sizeof(struct fn_task));
-	part = devm_kcalloc(&pdev->dev, 2, sizeof(*part), GFP_KERNEL);
+	part = devm_kcalloc(&pdev->dev, ARRAY_SIZE(fn_layout), sizeof(*part), GFP_KERNEL);
 	if (!part)
 		return -ENOMEM;
 	fg->nor_partitions = part;
-	for (i = 0; i < 2; i++) {
+	for (i = 0; i < ARRAY_SIZE(fn_layout); i++) {
 		struct mtd_info *mtd = &part[i].mtd;
 		part[i].fg = fg;
-		part[i].offset = i ? FN_HOME_BASE : FN_ETC_BASE;
-		mtd->name = i ? "home" : "etc";
-		mtd->size = i ? FN_HOME_BYTES : FN_ETC_BYTES;
+		part[i].offset = fn_layout[i].offset;
+		mtd->name = fn_layout[i].name;
+		mtd->size = fn_layout[i].size;
 		mtd->type = MTD_NORFLASH;
 		mtd->flags = MTD_CAP_NORFLASH;
 		mtd->erasesize = FN_ERASE_BYTES;

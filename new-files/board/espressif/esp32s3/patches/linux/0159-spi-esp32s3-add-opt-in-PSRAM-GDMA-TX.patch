@@ -1,0 +1,307 @@
+Subject: [PATCH] spi: esp32s3: add opt-in direct PSRAM GDMA TX
+
+Use the existing internal descriptor chain with whole-line PSRAM buffers
+and publish dirty data through the shared cache sync engine. Keep SRAM
+staging as the default and disable the trial on a direct transfer error.
+
+--- a/arch/xtensa/include/asm/esp32-cache.h
++++ b/arch/xtensa/include/asm/esp32-cache.h
+@@ -5,4 +5,5 @@
+ /* Shared S3 cache/MMU transaction registers, also used by NOMMU fork banks. */
+ extern raw_spinlock_t esp32_cache_lock;
+ void esp32_sync_exec_cache(unsigned long start, unsigned long end);
++bool esp32_writeback_dma_buffer(const void *buf, unsigned int len);
+ #endif
+--- a/arch/xtensa/mm/esp32-cache.c
++++ b/arch/xtensa/mm/esp32-cache.c
+@@ -3,6 +3,7 @@
+  * description. Code copied into PSRAM must be published to its I-bus alias.
+  * Keep caches enabled: kernel text is in flash and stacks/data are in PSRAM.
+  */
++#include <linux/export.h>
+ #include <linux/io.h>
+ #include <linux/iopoll.h>
+ #include <linux/kernel.h>
+@@ -14,6 +15,9 @@
+ #define DCACHE_SYNC_CTRL 0x28
+ #define DCACHE_SYNC_ADDR 0x2c
+ #define DCACHE_SYNC_SIZE 0x30
++#define DCACHE_AUTOLOAD_CTRL 0x4c
++#define DCACHE_AUTOLOAD_EN BIT(2)
++#define DCACHE_AUTOLOAD_DONE BIT(3)
+ #define ICACHE_CTRL 0x60
+ #define ICACHE_SYNC_CTRL 0x88
+ #define ICACHE_SYNC_ADDR 0x8c
+@@ -35,7 +39,7 @@
+ 	writel(value, (void __iomem *)(EXTMEM_BASE + offset));
+ }
+ 
+-static void cache_sync(u32 ctrl, u32 addr_reg, u32 size_reg,
++static int cache_sync(u32 ctrl, u32 addr_reg, u32 size_reg,
+ 		       unsigned long start, unsigned long end,
+ 		       u32 line_size, u32 operation, u32 done)
+ {
+@@ -44,15 +48,18 @@
+ 	u32 value;
+ 	int ret;
+ 
++	ret = readl_poll_timeout_atomic((void __iomem *)(EXTMEM_BASE + ctrl),
++		value, value & done, 0, 1000000);
++	if (ret)
++		return ret;
+ 	cache_write(addr_reg, aligned);
+ 	cache_write(size_reg, (cache_read(size_reg) & ~SYNC_SIZE_MASK) | lines);
+ 	mb();
+ 	cache_write(ctrl, cache_read(ctrl) | operation);
+ 	ret = readl_poll_timeout_atomic((void __iomem *)(EXTMEM_BASE + ctrl),
+ 		value, value & done, 0, 1000000);
+-	if (ret)
+-		panic("ESP32-S3 executable cache sync timeout");
+ 	mb();
++	return ret;
+ }
+ 
+ void esp32_sync_exec_cache(unsigned long start, unsigned long end)
+@@ -71,9 +78,43 @@
+ 	dline = 16U << ((cache_read(DCACHE_CTRL) >> 3) & 3);
+ 	iline = 16U << ((cache_read(ICACHE_CTRL) >> 3) & 1);
+ 	/* Publish D-bus stores before discarding the matching I-bus lines. */
+-	cache_sync(DCACHE_SYNC_CTRL, DCACHE_SYNC_ADDR, DCACHE_SYNC_SIZE,
+-		   start, end, dline, BIT(1), BIT(3));
+-	cache_sync(ICACHE_SYNC_CTRL, ICACHE_SYNC_ADDR, ICACHE_SYNC_SIZE,
+-		   start + IBUS_OFFSET, end + IBUS_OFFSET, iline, BIT(0), BIT(1));
++	if (cache_sync(DCACHE_SYNC_CTRL, DCACHE_SYNC_ADDR, DCACHE_SYNC_SIZE,
++		       start, end, dline, BIT(1), BIT(3)) ||
++	    cache_sync(ICACHE_SYNC_CTRL, ICACHE_SYNC_ADDR, ICACHE_SYNC_SIZE,
++		       start + IBUS_OFFSET, end + IBUS_OFFSET, iline, BIT(0), BIT(1)))
++		panic("ESP32-S3 executable cache sync timeout");
+ 	raw_spin_unlock_irqrestore(&esp32_cache_lock, flags);
+ }
++
++/* Publish a DMA-owned, whole-line buffer in the linear D-bus PSRAM window. */
++bool esp32_writeback_dma_buffer(const void *buf, unsigned int len)
++{
++	unsigned long start = (unsigned long)buf;
++	unsigned long flags;
++	u32 dline, autoload, value;
++	int ret = -EINVAL;
++
++	if (!len || start < PSRAM_START || start >= PSRAM_END ||
++	    len > PSRAM_END - start)
++		return false;
++
++	raw_spin_lock_irqsave(&esp32_cache_lock, flags);
++	dline = 16U << ((cache_read(DCACHE_CTRL) >> 3) & 3);
++	if (IS_ALIGNED(start | len, dline)) {
++		/* Match IDF's aligned writeback path: suspend D-cache autoload. */
++		autoload = cache_read(DCACHE_AUTOLOAD_CTRL);
++		if (autoload & DCACHE_AUTOLOAD_EN)
++			cache_write(DCACHE_AUTOLOAD_CTRL, autoload & ~DCACHE_AUTOLOAD_EN);
++		ret = readl_poll_timeout_atomic(
++			(void __iomem *)(EXTMEM_BASE + DCACHE_AUTOLOAD_CTRL),
++			value, value & DCACHE_AUTOLOAD_DONE, 0, 1000);
++		if (!ret)
++			ret = cache_sync(DCACHE_SYNC_CTRL, DCACHE_SYNC_ADDR, DCACHE_SYNC_SIZE,
++					 start, start + len, dline, BIT(1), BIT(3));
++		if (autoload & DCACHE_AUTOLOAD_EN)
++			cache_write(DCACHE_AUTOLOAD_CTRL, autoload);
++	}
++	raw_spin_unlock_irqrestore(&esp32_cache_lock, flags);
++	return !ret;
++}
++EXPORT_SYMBOL_GPL(esp32_writeback_dma_buffer);
+--- a/drivers/spi/spi-esp32.c
++++ b/drivers/spi/spi-esp32.c
+@@ -11,6 +11,10 @@
+ #include <linux/platform_device.h>
+ #include <linux/reset.h>
+ #include <linux/spi/spi.h>
++
++#ifdef CONFIG_XTENSA_SMP_ESP32
++#include <asm/esp32-cache.h>
++#endif
+ 
+ #define ESP32_SPI_DRIVER_NAME	"esp32_spi"
+ 
+@@ -97,8 +101,8 @@
+ 
+ 
+ /* S3 GDMA pair 0, exclusively assigned to SPI2. OUT is TX, IN RX.
+- * Bounce buffers and descriptors stay in uncached internal SRAM; Linux RAM
+- * (PSRAM) is never exposed directly to this DMA master.
++ * Descriptors and bounce buffers stay in uncached internal SRAM.
++ * The opt-in TX path can point descriptors at cache-synced PSRAM.
+  */
+ #define GDMA_MISC_CONF  0x3c8
+ #define GDMA_CLOCK_EN   BIT(4)
+@@ -110,6 +114,9 @@
+ #define GDMA_IN_LINK   0x020
+ #define GDMA_IN_PERI   0x048
+ #define GDMA_OUT_CONF0 0x060
++#define GDMA_OUT_CONF1 0x064
++#define GDMA_OUT_EXT_MEM_BLOCK GENMASK(14, 13)
++#define GDMA_OUT_EXT_MEM_32B 1
+ #define GDMA_IN_BURST  (BIT(2) | BIT(3))
+ #define GDMA_OUT_BURST (BIT(4) | BIT(5))
+ #define GDMA_OUT_STATUS 0x078
+@@ -131,12 +138,18 @@
+ #define GDMA_SIZE      GENMASK(11, 0)
+ #define GDMA_LENGTH    GENMASK(23, 12)
+ #define GDMA_MAX_BYTES 4092
++#define GDMA_PSRAM_ALIGN 64
++#define GDMA_PSRAM_DESC_BYTES round_down(GDMA_MAX_BYTES, GDMA_PSRAM_ALIGN)
+ #define GDMA_TX_DESC   0x00
+ #define GDMA_RX_DESC   0x10
+ #define GDMA_TX_DESC2  GDMA_RX_DESC
+ #define GDMA_TX_BUF    0x40
+ #define GDMA_RX_BUF    0x1040
+ #define GDMA_SRAM_SIZE 0x2040
++
++static bool psram_tx;
++module_param(psram_tx, bool, 0644);
++MODULE_PARM_DESC(psram_tx, "Try direct PSRAM GDMA for aligned ESP32-S3 TX buffers");
+ 
+ struct esp32_spi {
+ 	struct device *dev;
+@@ -148,6 +161,7 @@
+ 	int irq;
+ 	bool dma_failed;
+ 	u32 dma_chunks, dma_bytes, dma_errors;
++	u32 psram_chunks, psram_bytes, psram_errors, psram_fallbacks;
+ 	u32 dma_sck_hz, dma_setup_us, dma_prefill_us, dma_wait_us, dma_finish_us;
+ 	u32 speed_hz;			/* bus speed configured in SPI_CLOCK_REG */
+ 	struct completion done;		/* wake-up from interrupt */
+@@ -389,7 +403,7 @@
+ 			control |= GDMA_DESC_EOF;
+ 	}
+ 	writel(control, spi->dma_sram + offset);
+-	writel(spi->dma_phys + buffer, spi->dma_sram + offset + 4);
++	writel(buffer, spi->dma_sram + offset + 4);
+ 	writel(next ? spi->dma_phys + next : 0, spi->dma_sram + offset + 8);
+ }
+ 
+@@ -403,14 +417,25 @@
+ 	int ret = 0;
+ 	const char *phase = "prepare";
+ 	u32 len = 0;
++	bool direct = false;
+ 
+ 	while (remaining) {
+ 		ktime_t started = ktime_get(), dma_started, ready, spi_done;
+ 		u32 limit = tx && !rx ? 2 * GDMA_MAX_BYTES : GDMA_MAX_BYTES;
+-		u32 head, tail, in_raw, out_raw;
+-
++		u32 head, tail, in_raw, out_raw, tx_addr, tail_addr;
++
++		direct = false;
++#ifdef CONFIG_XTENSA_SMP_ESP32
++		if (READ_ONCE(psram_tx) && tx && !rx) {
++			direct = remaining <= 2 * GDMA_PSRAM_DESC_BYTES &&
++				 IS_ALIGNED((unsigned long)tx | remaining, GDMA_PSRAM_ALIGN) &&
++				 esp32_writeback_dma_buffer(tx, remaining);
++			if (!direct)
++				WRITE_ONCE(spi->psram_fallbacks, spi->psram_fallbacks + 1);
++		}
++#endif
+ 		len = min_t(u32, remaining, limit);
+-		head = min_t(u32, len, GDMA_MAX_BYTES);
++		head = min_t(u32, len, direct ? GDMA_PSRAM_DESC_BYTES : GDMA_MAX_BYTES);
+ 		tail = len - head;
+ 		ret = esp32_spi_prepare_transfer(spi, device, t, len);
+ 		if (ret)
+@@ -422,21 +447,32 @@
+ 		esp32_spi_write(spi, SPI_DMA_CONF_REG, SPI_DMA_MASTER_FLAGS);
+ 		esp32_spi_write(spi, SPI_DMA_CONF_REG,
+ 			SPI_DMA_MASTER_FLAGS | SPI_DMA_TX_ENA | (rx ? SPI_DMA_RX_ENA : 0));
+-		if (tx)
+-			memcpy_toio(spi->dma_sram + GDMA_TX_BUF, tx, head);
+-		else
+-			memset_io(spi->dma_sram + GDMA_TX_BUF, 0xff, head);
+-		/* TX-only messages can reuse the idle RX descriptor and buffer. */
+-		if (tail) {
+-			memcpy_toio(spi->dma_sram + GDMA_RX_BUF, tx + head, tail);
+-			esp32_spi_dma_desc(spi, GDMA_TX_DESC2, GDMA_RX_BUF,
+-					   tail, true, 0);
+-		}
+-		esp32_spi_dma_desc(spi, GDMA_TX_DESC, GDMA_TX_BUF, head, true,
++		if (direct) {
++			u32 conf = readl(spi->gdma + GDMA_OUT_CONF1);
++
++			writel((conf & ~GDMA_OUT_EXT_MEM_BLOCK) |
++			       FIELD_PREP(GDMA_OUT_EXT_MEM_BLOCK, GDMA_OUT_EXT_MEM_32B),
++			       spi->gdma + GDMA_OUT_CONF1);
++			tx_addr = (unsigned long)tx;
++			tail_addr = tx_addr + head;
++		} else {
++			tx_addr = spi->dma_phys + GDMA_TX_BUF;
++			tail_addr = spi->dma_phys + GDMA_RX_BUF;
++			if (tx)
++				memcpy_toio(spi->dma_sram + GDMA_TX_BUF, tx, head);
++			else
++				memset_io(spi->dma_sram + GDMA_TX_BUF, 0xff, head);
++			if (tail)
++				memcpy_toio(spi->dma_sram + GDMA_RX_BUF, tx + head, tail);
++		}
++		/* TX-only messages can reuse the idle RX descriptor. */
++		if (tail)
++			esp32_spi_dma_desc(spi, GDMA_TX_DESC2, tail_addr, tail, true, 0);
++		esp32_spi_dma_desc(spi, GDMA_TX_DESC, tx_addr, head, true,
+ 				   tail ? GDMA_TX_DESC2 : 0);
+ 		if (rx)
+-			esp32_spi_dma_desc(spi, GDMA_RX_DESC, GDMA_RX_BUF, len,
+-					   false, 0);
++			esp32_spi_dma_desc(spi, GDMA_RX_DESC, spi->dma_phys + GDMA_RX_BUF,
++					   len, false, 0);
+ 		/* Publish all data and descriptors before either channel can fetch. */
+ 		wmb();
+ 		reinit_completion(&spi->done);
+@@ -555,6 +591,10 @@
+ 			   (u32)ktime_us_delta(ktime_get(), spi_done));
+ 		WRITE_ONCE(spi->dma_chunks, spi->dma_chunks + 1);
+ 		WRITE_ONCE(spi->dma_bytes, spi->dma_bytes + len);
++		if (direct) {
++			WRITE_ONCE(spi->psram_chunks, spi->psram_chunks + 1);
++			WRITE_ONCE(spi->psram_bytes, spi->psram_bytes + len);
++		}
+ 		remaining -= len;
+ 	}
+ 	goto out;
+@@ -567,8 +607,14 @@
+ 		readl(spi->dma_sram + GDMA_RX_DESC), readl(spi->dma_sram + GDMA_TX_DESC),
+ 		readl(spi->gdma + GDMA_OUT_LINK), readl(spi->gdma + GDMA_OUT_STATUS));
+ 	WRITE_ONCE(spi->dma_errors, spi->dma_errors + 1);
+-	WRITE_ONCE(spi->dma_failed, true);
+-	dev_warn(spi->dev, "GDMA failed; subsequent requests use PIO until reboot\n");
++	if (direct) {
++		WRITE_ONCE(spi->psram_errors, spi->psram_errors + 1);
++		WRITE_ONCE(psram_tx, false);
++		dev_warn(spi->dev, "PSRAM GDMA disabled after TX failure; returning to SRAM staging\n");
++	} else {
++		WRITE_ONCE(spi->dma_failed, true);
++		dev_warn(spi->dev, "GDMA failed; subsequent requests use PIO until reboot\n");
++	}
+ 	/* The current transfer still fails: MMC must reissue its command, not
+ 	 * replay only a data phase after the card has already consumed it.
+ 	 */
+@@ -739,7 +785,21 @@
+ }
+ static DEVICE_ATTR_RO(dma_timing);
+ 
++static ssize_t dma_psram_status_show(struct device *dev,
++				    struct device_attribute *attr, char *buf)
++{
++	struct spi_controller *host = container_of(dev, struct spi_controller, dev);
++	struct esp32_spi *spi = spi_controller_get_devdata(host);
++
++	return sysfs_emit(buf, "enabled=%u chunks=%u bytes=%u errors=%u fallbacks=%u\n",
++		READ_ONCE(psram_tx), READ_ONCE(spi->psram_chunks),
++		READ_ONCE(spi->psram_bytes), READ_ONCE(spi->psram_errors),
++		READ_ONCE(spi->psram_fallbacks));
++}
++static DEVICE_ATTR_RO(dma_psram_status);
++
+ static struct attribute *esp32_spi_attrs[] = {
++	&dev_attr_dma_psram_status.attr,
+ 	&dev_attr_dma_status.attr,
+ 	&dev_attr_dma_timing.attr,
+ 	NULL,

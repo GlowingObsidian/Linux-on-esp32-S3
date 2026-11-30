@@ -229,10 +229,23 @@ class ConsoleConfigTests(unittest.TestCase):
 
 class BootargsTests(unittest.TestCase):
     def test_a_patch_adds_console_tty1(self):
-        found = [text for text in PATCHES.glob('*.patch')
-                 if 'console=tty1' in text.read_text()]
+        found = []
+        for path in PATCHES.glob('*.patch'):
+            bootargs = [line for line in path.read_text().splitlines()
+                        if 'bootargs' in line and 'console=tty1' in line]
+            if any(line.startswith('+') for line in bootargs) and not any(
+                    line.startswith('-') for line in bootargs):
+                found.append(path)
         self.assertEqual(len(found), 1,
                          'exactly one patch should add console=tty1, got %r' % found)
+
+    def test_the_st7789_profile_routes_both_consoles(self):
+        profile = ROOT / 'experiments/flash-guard/arduino-nano-esp32-st7789.dts'
+        bootargs = profile.read_text().split('bootargs = "', 1)[1].split('"', 1)[0]
+        args = bootargs.split()
+        self.assertIn('fbcon=font:ProFont6x11', args)
+        self.assertLess(args.index('console=tty1'), args.index('console=ttyS0,115200n8'))
+        self.assertIn('root=mtd:rootfs', args)
 
     def test_the_serial_console_survives(self):
         # Both console= arguments have to be on the line. Dropping ttyS0 would
@@ -309,10 +322,10 @@ class InittabTests(unittest.TestCase):
         # has to be true is therefore that the line is deleted before it is
         # written, so the value in the script is the value that ships.
         text = TRIM.read_text()
-        self.assertIn("sed -i '/^::respawn:\\/sbin\\/getty -L tty1 /d'", text,
-                      'the tty1 line has to be deleted before it is appended, '
-                      'or a stale line from an earlier build survives')
-        self.assertIn('::respawn:/sbin/getty -L tty1 0 linux', text,
+        for tty_id in ('', 'tty1'):
+            self.assertIn(rf'/^{tty_id}::respawn:\/sbin\/getty -L tty1 /d', text,
+                          'both historical tty1 getty entries must be removed')
+        self.assertIn('tty1::respawn:/sbin/getty -L tty1 0 linux', text,
                       'the panel getty has to name the `linux` terminal type; '
                       'vt100 has no colour and tells the shell the wrong width')
 

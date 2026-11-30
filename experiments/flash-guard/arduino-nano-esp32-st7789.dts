@@ -1,0 +1,49 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+#include "arduino-nano-esp32-external.dts"
+
+&{/chosen} {
+	bootargs = "earlycon=esp32s3uart,mmio32,0x60000000,115200n8,40000000 console=tty1 console=ttyS0,115200n8 fbcon=font:ProFont6x11 dir.sysfs_drop_dentries=1 root=mtd:rootfs rootfstype=cramfs ro esp32s3_rsa.selftest=1 panic=10 panic_console_replay";
+};
+
+&spi2 {
+	reg = <0x60024000 0x100>, <0x6003f000 0x1000>,
+	      <0x3fccc700 0x20>;
+	reg-names = "spi", "gdma", "dma-sram";
+	espressif,psram-tx-only;
+	clocks = <&spi2_clk>, <&gdma_clk>;
+	clock-names = "spi", "dma";
+	resets = <&reset 6>, <&reset 38>;
+	reset-names = "reset", "dma";
+	status = "okay";
+
+	/* The SD tree removed the panel from the base Nano tree. Restore
+	 * the tested 240x240, top-aligned mode-3 panel on CS0.
+	 */
+	panel@0 {
+		compatible = "sitronix,st7789v";
+		reg = <0>;
+		/* 80 MHz / 6, inside the panel's 66 ns write-cycle spec. */
+		spi-max-frequency = <13333334>;
+		spi-cpol;
+		spi-cpha;
+		width = <240>;
+		height = <240>;
+		/* MX | MY turns the mounted panel 180 degrees. Reversing the
+		 * 320-row address counter moves the 240 visible rows to 80..319.
+		 */
+		madctl = <0xc0>;
+		row-offset = <80>;
+		buswidth = <8>;
+		/* The TX-only GDMA chain carries sixteen RGB565 scanlines. */
+		txbuflen = <7680>;
+		dc-gpios = <&gpio0 6 GPIO_ACTIVE_HIGH>;
+		reset-gpios = <&gpio0 7 GPIO_ACTIVE_LOW>;
+	};
+};
+
+&{/wifi_blob} {
+	/* Keep SPI2's descriptors and Wi-Fi in disjoint parts of the
+	 * firmware-reserved 64 KiB, with the separate Wi-Fi IRAM unchanged.
+	 */
+	reg = <0x3fcce800 0xdf00>, <0x3fca0000 0x10000>;
+};

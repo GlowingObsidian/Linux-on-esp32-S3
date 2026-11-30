@@ -1,0 +1,87 @@
+Subject: [PATCH] esp32s3: drain SPI2 DMA before guarded NOR operations
+
+The CPU rendezvous does not stop GDMA access to external PSRAM.
+Concurrent display refresh and JFFS2 programming leave SPI0 busy
+at the NOR preflight. A failure after earlier program chunks can
+leave JFFS2 with a short write and disable further NOR writes.
+
+Hold a sleepable MSPI lock for a DMA transfer through cleanup and
+for a guarded NOR command through cache restoration. Keep the
+existing hardware preflight and the PSRAM-only panel policy.
+
+diff --git a/arch/xtensa/include/asm/esp32-cache.h b/arch/xtensa/include/asm/esp32-cache.h
+--- a/arch/xtensa/include/asm/esp32-cache.h
++++ b/arch/xtensa/include/asm/esp32-cache.h
+@@ -1,9 +1,12 @@
+ /* SPDX-License-Identifier: GPL-2.0-only */
+ #ifndef _XTENSA_ESP32_CACHE_H
+ #define _XTENSA_ESP32_CACHE_H
++#include <linux/mutex.h>
+ #include <linux/spinlock_types.h>
+ /* Shared S3 cache/MMU transaction registers, also used by NOMMU fork banks. */
+ extern raw_spinlock_t esp32_cache_lock;
++/* Serialize sleepable DMA transfers against cache-off MSPI operations. */
++extern struct mutex esp32_mspi_access_lock;
+ void esp32_sync_exec_cache(unsigned long start, unsigned long end);
+ bool esp32_writeback_dma_buffer(const void *buf, unsigned int len);
+ #endif
+diff --git a/arch/xtensa/mm/esp32-cache.c b/arch/xtensa/mm/esp32-cache.c
+--- a/arch/xtensa/mm/esp32-cache.c
++++ b/arch/xtensa/mm/esp32-cache.c
+@@ -28,6 +28,8 @@
+ #define IBUS_OFFSET 0x06000000UL
+ 
+ DEFINE_RAW_SPINLOCK(esp32_cache_lock);
++DEFINE_MUTEX(esp32_mspi_access_lock);
++EXPORT_SYMBOL_GPL(esp32_mspi_access_lock);
+ 
+ static u32 cache_read(u32 offset)
+ {
+diff --git a/drivers/mtd/devices/esp32s3-flash-nor-main.inc b/drivers/mtd/devices/esp32s3-flash-nor-main.inc
+--- a/drivers/mtd/devices/esp32s3-flash-nor-main.inc
++++ b/drivers/mtd/devices/esp32s3-flash-nor-main.inc
+@@ -2,6 +2,9 @@
+ /* Included by the SRAM guard owner. The read-only root-flash driver remains
+  * unchanged; these two MTDs expose only the validated etc/home intervals. */
+ #include <linux/mtd/mtd.h>
++#ifdef CONFIG_XTENSA_SMP_ESP32
++#include <asm/esp32-cache.h>
++#endif
+ #include "esp32s3-flash-nor.h"
+ 
+ struct fn_partition {
+@@ -28,6 +31,10 @@
+ 	u32 probe[16], cpu, i;
+ 	int ret;
+ 
++#ifdef CONFIG_XTENSA_SMP_ESP32
++	/* stop_machine parks the CPUs, but cannot drain the SPI2 GDMA master. */
++	guard(mutex)(&esp32_mspi_access_lock);
++#endif
+ 	memset_io(c, 0, sizeof(*c));
+ 	memset_io(t, 0, sizeof(*t));
+ 	writel(op, &t->operation);
+diff --git a/drivers/spi/spi-esp32.c b/drivers/spi/spi-esp32.c
+--- a/drivers/spi/spi-esp32.c
++++ b/drivers/spi/spi-esp32.c
+@@ -102,8 +102,7 @@
+ 
+ 
+ /* S3 GDMA pair 0, exclusively assigned to SPI2. OUT is TX, IN RX.
+- * Descriptors and bounce buffers stay in uncached internal SRAM.
+- * The opt-in TX path can point descriptors at cache-synced PSRAM.
++ * The descriptors use uncached SRAM. TX data can use cache-synced PSRAM.
+  */
+ #define GDMA_MISC_CONF  0x3c8
+ #define GDMA_CLOCK_EN   BIT(4)
+@@ -423,6 +422,10 @@
+ 	u32 len = 0;
+ 	bool direct = false;
+ 
++#ifdef CONFIG_XTENSA_SMP_ESP32
++	/* Keep cache-off NOR commands out until hardware has stopped fetching. */
++	guard(mutex)(&esp32_mspi_access_lock);
++#endif
+ 	while (remaining) {
+ 		ktime_t started = ktime_get(), dma_started, ready, spi_done;
+ 		u32 limit = tx && !rx ? 2 * GDMA_MAX_BYTES : GDMA_MAX_BYTES;

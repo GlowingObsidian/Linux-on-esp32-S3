@@ -54,7 +54,7 @@ typedef uint8_t u8;
 static unsigned long jiffies;
 static unsigned commands, fail_after;
 static bool stuck, missing_done;
-struct esp32_spi { u8 *regs; u32 *clk; u32 speed_hz; void *gdma; void *dev; bool dma_failed; };
+struct esp32_spi { u8 *regs; u32 *clk; u32 speed_hz; void *gdma; void *dev; bool dma_failed, psram_tx_only; };
 struct spi_controller { struct esp32_spi *data; };
 struct spi_device { struct spi_controller *controller; u32 mode; bool gpio; };
 struct spi_message { struct spi_device *spi; };

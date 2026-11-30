@@ -1,0 +1,183 @@
+Subject: [PATCH] spi: esp32s3: keep Nano panel TX payloads in PSRAM
+
+Select strict TX via the board description. Stage short or unaligned
+payloads in a whole-line PSRAM allocation and keep link descriptors in
+internal SRAM. Report errors without changing the selected path.
+
+--- a/drivers/spi/spi-esp32.c
++++ b/drivers/spi/spi-esp32.c
+@@ -5,6 +5,7 @@
+ #include <linux/clk.h>
+ #include <linux/interrupt.h>
+ #include <linux/iopoll.h>
++#include <linux/slab.h>
+ #include <linux/ktime.h>
+ #include <linux/module.h>
+ #include <linux/of.h>
+@@ -146,6 +147,7 @@
+ #define GDMA_TX_BUF    0x40
+ #define GDMA_RX_BUF    0x1040
+ #define GDMA_SRAM_SIZE 0x2040
++#define GDMA_DESC_SRAM_SIZE 0x20
+ 
+ static bool psram_tx;
+ module_param(psram_tx, bool, 0644);
+@@ -159,9 +161,11 @@
+ 	u32 dma_phys;
+ 	struct clk *dma_clk;
+ 	int irq;
+-	bool dma_failed;
++	bool dma_failed, psram_tx_only;
++	u8 *psram_stage;
+ 	u32 dma_chunks, dma_bytes, dma_errors;
+ 	u32 psram_chunks, psram_bytes, psram_errors, psram_fallbacks;
++	u32 psram_staged;
+ 	u32 dma_sck_hz, dma_setup_us, dma_prefill_us, dma_wait_us, dma_finish_us;
+ 	u32 speed_hz;			/* bus speed configured in SPI_CLOCK_REG */
+ 	struct completion done;		/* wake-up from interrupt */
+@@ -423,10 +427,30 @@
+ 		ktime_t started = ktime_get(), dma_started, ready, spi_done;
+ 		u32 limit = tx && !rx ? 2 * GDMA_MAX_BYTES : GDMA_MAX_BYTES;
+ 		u32 head, tail, in_raw, out_raw, tx_addr, tail_addr;
+-
+-		direct = false;
++		const u8 *source = tx;
++		bool staged = false;
++
++		direct = spi->psram_tx_only;
++		if (direct)
++			limit = 2 * GDMA_PSRAM_DESC_BYTES;
++		len = min_t(u32, remaining, limit);
+ #ifdef CONFIG_XTENSA_SMP_ESP32
+-		if (READ_ONCE(psram_tx) && tx && !rx) {
++		if (direct) {
++			if (!IS_ALIGNED((unsigned long)tx | len, GDMA_PSRAM_ALIGN) ||
++			    !esp32_writeback_dma_buffer(tx, len)) {
++				u32 synced = ALIGN(len, GDMA_PSRAM_ALIGN);
++
++				memcpy(spi->psram_stage, tx, len);
++				memset(spi->psram_stage + len, 0, synced - len);
++				if (!esp32_writeback_dma_buffer(spi->psram_stage, synced)) {
++					phase = "PSRAM writeback";
++					ret = -EIO;
++					goto abort;
++				}
++				source = spi->psram_stage;
++				staged = true;
++			}
++		} else if (READ_ONCE(psram_tx) && tx && !rx) {
+ 			direct = remaining <= 2 * GDMA_PSRAM_DESC_BYTES &&
+ 				 IS_ALIGNED((unsigned long)tx | remaining, GDMA_PSRAM_ALIGN) &&
+ 				 esp32_writeback_dma_buffer(tx, remaining);
+@@ -434,7 +458,6 @@
+ 				WRITE_ONCE(spi->psram_fallbacks, spi->psram_fallbacks + 1);
+ 		}
+ #endif
+-		len = min_t(u32, remaining, limit);
+ 		head = min_t(u32, len, direct ? GDMA_PSRAM_DESC_BYTES : GDMA_MAX_BYTES);
+ 		tail = len - head;
+ 		ret = esp32_spi_prepare_transfer(spi, device, t, len);
+@@ -453,7 +476,7 @@
+ 			writel((conf & ~GDMA_OUT_EXT_MEM_BLOCK) |
+ 			       FIELD_PREP(GDMA_OUT_EXT_MEM_BLOCK, GDMA_OUT_EXT_MEM_32B),
+ 			       spi->gdma + GDMA_OUT_CONF1);
+-			tx_addr = (unsigned long)tx;
++			tx_addr = (unsigned long)source;
+ 			tail_addr = tx_addr + head;
+ 		} else {
+ 			tx_addr = spi->dma_phys + GDMA_TX_BUF;
+@@ -594,6 +617,8 @@
+ 		if (direct) {
+ 			WRITE_ONCE(spi->psram_chunks, spi->psram_chunks + 1);
+ 			WRITE_ONCE(spi->psram_bytes, spi->psram_bytes + len);
++			if (staged)
++				WRITE_ONCE(spi->psram_staged, spi->psram_staged + 1);
+ 		}
+ 		remaining -= len;
+ 	}
+@@ -609,8 +634,10 @@
+ 	WRITE_ONCE(spi->dma_errors, spi->dma_errors + 1);
+ 	if (direct) {
+ 		WRITE_ONCE(spi->psram_errors, spi->psram_errors + 1);
+-		WRITE_ONCE(psram_tx, false);
+-		dev_warn(spi->dev, "PSRAM GDMA disabled after TX failure; returning to SRAM staging\n");
++		if (!spi->psram_tx_only) {
++			WRITE_ONCE(psram_tx, false);
++			dev_warn(spi->dev, "PSRAM GDMA disabled after TX failure; returning to SRAM staging\n");
++		}
+ 	} else {
+ 		WRITE_ONCE(spi->dma_failed, true);
+ 		dev_warn(spi->dev, "GDMA failed; subsequent requests use PIO until reboot\n");
+@@ -647,7 +674,10 @@
+ 	struct reset_control *rst;
+ 	int ret;
+ 
++	spi->psram_tx_only = of_property_read_bool(pdev->dev.of_node, "espressif,psram-tx-only");
+ 	if (!platform_get_resource_byname(pdev, IORESOURCE_MEM, "gdma")) {
++		if (spi->psram_tx_only)
++			return -EINVAL;
+ 		dev_info(&pdev->dev, "PIO baseline: GDMA not initialized\n");
+ 		return 0;
+ 	}
+@@ -658,10 +688,22 @@
+ 		return dev_err_probe(&pdev->dev, -EBUSY,
+ 			"disable experimental ESP32_GDMA before assigning SPI DMA\n");
+ 	res = platform_get_resource_byname(pdev, IORESOURCE_MEM, "dma-sram");
+-	if (!res || resource_size(res) < GDMA_SRAM_SIZE ||
++	if (!res || resource_size(res) <
++	    (spi->psram_tx_only ? GDMA_DESC_SRAM_SIZE : GDMA_SRAM_SIZE) ||
+ 	    res->start < 0x3fc88000 || res->end >= 0x3fce0000 ||
+ 	    !IS_ALIGNED(res->start, 4))
+ 		return -EINVAL;
++	if (spi->psram_tx_only) {
++		u8 *stage;
++
++		if (!IS_ENABLED(CONFIG_XTENSA_SMP_ESP32))
++			return -EOPNOTSUPP;
++		stage = devm_kmalloc(&pdev->dev, 2 * GDMA_PSRAM_DESC_BYTES +
++				     GDMA_PSRAM_ALIGN - 1, GFP_KERNEL);
++		if (!stage)
++			return -ENOMEM;
++		spi->psram_stage = PTR_ALIGN(stage, GDMA_PSRAM_ALIGN);
++	}
+ 	spi->dma_phys = res->start;
+ 	spi->dma_sram = devm_ioremap_resource(&pdev->dev, res);
+ 	if (IS_ERR(spi->dma_sram))
+@@ -681,7 +723,9 @@
+ 	ret = esp32_spi_dma_hw_init(spi);
+ 	if (ret)
+ 		return dev_err_probe(&pdev->dev, ret, "GDMA clock/reset readback failed\n");
+-	dev_info(&pdev->dev, "SPI2 GDMA pair 0, internal SRAM bounce buffers\n");
++	dev_info(&pdev->dev, "SPI2 GDMA pair 0, %s\n",
++		 spi->psram_tx_only ? "PSRAM-only TX and SRAM descriptors" :
++		 "internal SRAM bounce buffers");
+ 	return 0;
+ }
+ 
+@@ -696,6 +740,11 @@
+ 	unsigned int remaining_words = t->len;
+ 	int ret;
+ 
++	if (spi->psram_tx_only) {
++		if (!tx_ptr || rx_ptr || !t->len)
++			return -EINVAL;
++		return esp32_spi_dma_transfer(spi, device, t);
++	}
+ 	if (spi->gdma && !spi->dma_failed && t->len >= ESP32_SPI_FIFO_SIZE && !(t->len & 3))
+ 		return esp32_spi_dma_transfer(spi, device, t);
+ 
+@@ -791,10 +840,11 @@
+ 	struct spi_controller *host = container_of(dev, struct spi_controller, dev);
+ 	struct esp32_spi *spi = spi_controller_get_devdata(host);
+ 
+-	return sysfs_emit(buf, "enabled=%u chunks=%u bytes=%u errors=%u fallbacks=%u\n",
+-		READ_ONCE(psram_tx), READ_ONCE(spi->psram_chunks),
++	return sysfs_emit(buf, "enabled=%u chunks=%u bytes=%u errors=%u fallbacks=%u strict=%u staged=%u\n",
++		spi->psram_tx_only || READ_ONCE(psram_tx), READ_ONCE(spi->psram_chunks),
+ 		READ_ONCE(spi->psram_bytes), READ_ONCE(spi->psram_errors),
+-		READ_ONCE(spi->psram_fallbacks));
++		READ_ONCE(spi->psram_fallbacks), spi->psram_tx_only,
++		READ_ONCE(spi->psram_staged));
+ }
+ static DEVICE_ATTR_RO(dma_psram_status);
+ 

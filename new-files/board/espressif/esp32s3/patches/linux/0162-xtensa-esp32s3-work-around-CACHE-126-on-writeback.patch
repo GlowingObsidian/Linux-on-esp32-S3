@@ -1,0 +1,167 @@
+Subject: [PATCH] xtensa: freeze S3 D-cache across manual PSRAM writebacks
+
+Implement the CACHE-126 workaround used by ESP-IDF. Serialize the
+cache sync registers, mask local interrupts and keep the critical
+sequence register-only while the shared data cache is frozen. Use
+it for both DMA buffer publication and executable PSRAM mappings.
+
+diff --git a/arch/xtensa/mm/esp32-cache.c b/arch/xtensa/mm/esp32-cache.c
+--- a/arch/xtensa/mm/esp32-cache.c
++++ b/arch/xtensa/mm/esp32-cache.c
+@@ -13,8 +13,7 @@
+ #define EXTMEM_BASE 0x600c4000UL
+ #define DCACHE_CTRL 0x00
+ #define DCACHE_SYNC_CTRL 0x28
+-#define DCACHE_SYNC_ADDR 0x2c
+-#define DCACHE_SYNC_SIZE 0x30
++#define DCACHE_SYNC_DONE BIT(3)
+ #define DCACHE_AUTOLOAD_CTRL 0x4c
+ #define DCACHE_AUTOLOAD_EN BIT(2)
+ #define DCACHE_AUTOLOAD_DONE BIT(3)
+@@ -30,6 +29,8 @@
+ DEFINE_RAW_SPINLOCK(esp32_cache_lock);
+ DEFINE_MUTEX(esp32_mspi_access_lock);
+ EXPORT_SYMBOL_GPL(esp32_mspi_access_lock);
++
++void esp32_dcache_writeback_frozen(void __iomem *extmem, u32 addr, u32 lines);
+ 
+ static u32 cache_read(u32 offset)
+ {
+@@ -64,6 +65,30 @@
+ 	return ret;
+ }
+ 
++/* Caller holds esp32_cache_lock with local interrupts masked. */
++static int dcache_writeback(unsigned long start, unsigned long end, u32 line)
++{
++	void __iomem *extmem = (void __iomem *)EXTMEM_BASE;
++	u32 addr = round_down(start, line);
++	u32 lines = (round_up(end, line) - addr) / line;
++	u32 autoload = cache_read(DCACHE_AUTOLOAD_CTRL);
++	u32 value;
++	int ret;
++
++	if (autoload & DCACHE_AUTOLOAD_EN)
++		cache_write(DCACHE_AUTOLOAD_CTRL, autoload & ~DCACHE_AUTOLOAD_EN);
++	ret = readl_poll_timeout_atomic(extmem + DCACHE_AUTOLOAD_CTRL,
++		value, value & DCACHE_AUTOLOAD_DONE, 0, 1000);
++	if (!ret)
++		ret = readl_poll_timeout_atomic(extmem + DCACHE_SYNC_CTRL,
++			value, value & DCACHE_SYNC_DONE, 0, 1000);
++	if (!ret)
++		esp32_dcache_writeback_frozen(extmem, addr, lines);
++	if (autoload & DCACHE_AUTOLOAD_EN)
++		cache_write(DCACHE_AUTOLOAD_CTRL, autoload);
++	return ret;
++}
++
+ void esp32_sync_exec_cache(unsigned long start, unsigned long end)
+ {
+ 	unsigned long flags;
+@@ -80,8 +105,7 @@
+ 	dline = 16U << ((cache_read(DCACHE_CTRL) >> 3) & 3);
+ 	iline = 16U << ((cache_read(ICACHE_CTRL) >> 3) & 1);
+ 	/* Publish D-bus stores before discarding the matching I-bus lines. */
+-	if (cache_sync(DCACHE_SYNC_CTRL, DCACHE_SYNC_ADDR, DCACHE_SYNC_SIZE,
+-		       start, end, dline, BIT(1), BIT(3)) ||
++	if (dcache_writeback(start, end, dline) ||
+ 	    cache_sync(ICACHE_SYNC_CTRL, ICACHE_SYNC_ADDR, ICACHE_SYNC_SIZE,
+ 		       start + IBUS_OFFSET, end + IBUS_OFFSET, iline, BIT(0), BIT(1)))
+ 		panic("ESP32-S3 executable cache sync timeout");
+@@ -93,7 +117,7 @@
+ {
+ 	unsigned long start = (unsigned long)buf;
+ 	unsigned long flags;
+-	u32 dline, autoload, value;
++	u32 dline;
+ 	int ret = -EINVAL;
+ 
+ 	if (!len || start < PSRAM_START || start >= PSRAM_END ||
+@@ -102,20 +126,8 @@
+ 
+ 	raw_spin_lock_irqsave(&esp32_cache_lock, flags);
+ 	dline = 16U << ((cache_read(DCACHE_CTRL) >> 3) & 3);
+-	if (IS_ALIGNED(start | len, dline)) {
+-		/* Match IDF's aligned writeback path: suspend D-cache autoload. */
+-		autoload = cache_read(DCACHE_AUTOLOAD_CTRL);
+-		if (autoload & DCACHE_AUTOLOAD_EN)
+-			cache_write(DCACHE_AUTOLOAD_CTRL, autoload & ~DCACHE_AUTOLOAD_EN);
+-		ret = readl_poll_timeout_atomic(
+-			(void __iomem *)(EXTMEM_BASE + DCACHE_AUTOLOAD_CTRL),
+-			value, value & DCACHE_AUTOLOAD_DONE, 0, 1000);
+-		if (!ret)
+-			ret = cache_sync(DCACHE_SYNC_CTRL, DCACHE_SYNC_ADDR, DCACHE_SYNC_SIZE,
+-					 start, start + len, dline, BIT(1), BIT(3));
+-		if (autoload & DCACHE_AUTOLOAD_EN)
+-			cache_write(DCACHE_AUTOLOAD_CTRL, autoload);
+-	}
++	if (IS_ALIGNED(start | len, dline))
++		ret = dcache_writeback(start, start + len, dline);
+ 	raw_spin_unlock_irqrestore(&esp32_cache_lock, flags);
+ 	return !ret;
+ }
+diff --git a/arch/xtensa/mm/esp32-dcache-writeback.S b/arch/xtensa/mm/esp32-dcache-writeback.S
+new file mode 100644
+--- /dev/null
++++ b/arch/xtensa/mm/esp32-dcache-writeback.S
+@@ -0,0 +1,51 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++/*
++ * ESP32-S3 CACHE-126. As in ESP-IDF's cache_writeback_items_freeze,
++ * use a single register window throughout the freeze. No calls, spills,
++ * literals, or accesses through the PSRAM stack are allowed until thaw.
++ * This section is copied to reserved internal IRAM by the boot relocation.
++ * Local interrupts are masked by the caller.
++ */
++#define SYNC_CTRL	0x28
++#define SYNC_ADDR	0x2c
++#define SYNC_SIZE	0x30
++#define FREEZE		0x150
++
++	.pushsection .exception.text, "ax"
++	.align 4
++	.global esp32_dcache_writeback_frozen
++	.type esp32_dcache_writeback_frozen, @function
++esp32_dcache_writeback_frozen:
++	entry	sp, 32
++	s32i	a3, a2, SYNC_ADDR
++	s32i	a4, a2, SYNC_SIZE
++	memw
++
++	l32i	a3, a2, FREEZE
++	movi	a4, -3
++	and	a4, a3, a4
++	movi	a5, 1
++	or	a4, a4, a5
++	s32i	a4, a2, FREEZE
++.Lfrozen:
++	l32i	a4, a2, FREEZE
++	memw
++	bbci	a4, 2, .Lfrozen
++
++	l32i	a4, a2, SYNC_CTRL
++	movi	a5, 2
++	or	a4, a4, a5
++	s32i	a4, a2, SYNC_CTRL
++.Lwriteback:
++	l32i	a4, a2, SYNC_CTRL
++	memw
++	bbci	a4, 3, .Lwriteback
++
++	s32i	a3, a2, FREEZE
++.Lthawed:
++	l32i	a4, a2, FREEZE
++	memw
++	bbsi	a4, 2, .Lthawed
++	retw
++	.size esp32_dcache_writeback_frozen, . - esp32_dcache_writeback_frozen
++	.popsection
+diff --git a/arch/xtensa/mm/Makefile b/arch/xtensa/mm/Makefile
+--- a/arch/xtensa/mm/Makefile
++++ b/arch/xtensa/mm/Makefile
+@@ -13,4 +13,4 @@
+ KASAN_SANITIZE_kasan_init.o := n
+ KASAN_SANITIZE_mmu.o := n
+ 
+-obj-$(CONFIG_XTENSA_SMP_ESP32) += esp32-cache.o
++obj-$(CONFIG_XTENSA_SMP_ESP32) += esp32-cache.o esp32-dcache-writeback.o

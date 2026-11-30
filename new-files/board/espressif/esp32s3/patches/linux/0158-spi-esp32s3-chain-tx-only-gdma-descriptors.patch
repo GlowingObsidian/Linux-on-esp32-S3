@@ -1,0 +1,118 @@
+Subject: [PATCH] spi: esp32s3: chain two descriptors for TX-only GDMA
+
+Reuse the inactive RX descriptor and SRAM buffer for a second TX link.
+Validate both descriptor writebacks and keep one interrupt per SPI
+transaction. Receive and duplex transfers retain the existing layout.
+
+--- a/drivers/spi/spi-esp32.c
++++ b/drivers/spi/spi-esp32.c
+@@ -133,6 +133,7 @@
+ #define GDMA_MAX_BYTES 4092
+ #define GDMA_TX_DESC   0x00
+ #define GDMA_RX_DESC   0x10
++#define GDMA_TX_DESC2  GDMA_RX_DESC
+ #define GDMA_TX_BUF    0x40
+ #define GDMA_RX_BUF    0x1040
+ #define GDMA_SRAM_SIZE 0x2040
+@@ -378,15 +379,18 @@
+ }
+ 
+ static void esp32_spi_dma_desc(struct esp32_spi *spi, u32 offset,
+-			       u32 buffer, u32 len, bool tx)
++			       u32 buffer, u32 len, bool tx, u32 next)
+ {
+ 	u32 control = GDMA_OWNER | FIELD_PREP(GDMA_SIZE, len);
+ 
+-	if (tx)
+-		control |= GDMA_DESC_EOF | FIELD_PREP(GDMA_LENGTH, len);
++	if (tx) {
++		control |= FIELD_PREP(GDMA_LENGTH, len);
++		if (!next)
++			control |= GDMA_DESC_EOF;
++	}
+ 	writel(control, spi->dma_sram + offset);
+ 	writel(spi->dma_phys + buffer, spi->dma_sram + offset + 4);
+-	writel(0, spi->dma_sram + offset + 8);
++	writel(next ? spi->dma_phys + next : 0, spi->dma_sram + offset + 8);
+ }
+ 
+ static int esp32_spi_dma_transfer(struct esp32_spi *spi,
+@@ -402,10 +406,12 @@
+ 
+ 	while (remaining) {
+ 		ktime_t started = ktime_get(), dma_started, ready, spi_done;
+-		u32 chunk = min_t(u32, remaining, GDMA_MAX_BYTES);
+-		u32 in_raw, out_raw;
+-
+-		len = chunk;
++		u32 limit = tx && !rx ? 2 * GDMA_MAX_BYTES : GDMA_MAX_BYTES;
++		u32 head, tail, in_raw, out_raw;
++
++		len = min_t(u32, remaining, limit);
++		head = min_t(u32, len, GDMA_MAX_BYTES);
++		tail = len - head;
+ 		ret = esp32_spi_prepare_transfer(spi, device, t, len);
+ 		if (ret)
+ 			return ret;
+@@ -417,12 +423,20 @@
+ 		esp32_spi_write(spi, SPI_DMA_CONF_REG,
+ 			SPI_DMA_MASTER_FLAGS | SPI_DMA_TX_ENA | (rx ? SPI_DMA_RX_ENA : 0));
+ 		if (tx)
+-			memcpy_toio(spi->dma_sram + GDMA_TX_BUF, tx, len);
++			memcpy_toio(spi->dma_sram + GDMA_TX_BUF, tx, head);
+ 		else
+-			memset_io(spi->dma_sram + GDMA_TX_BUF, 0xff, len);
+-		esp32_spi_dma_desc(spi, GDMA_TX_DESC, GDMA_TX_BUF, len, true);
++			memset_io(spi->dma_sram + GDMA_TX_BUF, 0xff, head);
++		/* TX-only messages can reuse the idle RX descriptor and buffer. */
++		if (tail) {
++			memcpy_toio(spi->dma_sram + GDMA_RX_BUF, tx + head, tail);
++			esp32_spi_dma_desc(spi, GDMA_TX_DESC2, GDMA_RX_BUF,
++					   tail, true, 0);
++		}
++		esp32_spi_dma_desc(spi, GDMA_TX_DESC, GDMA_TX_BUF, head, true,
++				   tail ? GDMA_TX_DESC2 : 0);
+ 		if (rx)
+-			esp32_spi_dma_desc(spi, GDMA_RX_DESC, GDMA_RX_BUF, len, false);
++			esp32_spi_dma_desc(spi, GDMA_RX_DESC, GDMA_RX_BUF, len,
++					   false, 0);
+ 		/* Publish all data and descriptors before either channel can fetch. */
+ 		wmb();
+ 		reinit_completion(&spi->done);
+@@ -480,9 +494,8 @@
+ 		ret = esp32_spi_wait(spi);
+ 		if (ret)
+ 			goto abort;
+-		/* One descriptor per chunk: OUT_DONE confirms its payload reached
+-		 * SPI. SPI_TRANS_DONE above confirms it also left the wire. This
+-		 * is not a multi-descriptor chain requiring OUT_TOTAL_EOF.
++		/* SPI_TRANS_DONE covers the entire wire transaction. OUT_DONE
++		 * covers a descriptor, so also verify ownership of both links.
+ 		 */
+ 		phase = "TX descriptor done";
+ 		ret = readl_poll_timeout_atomic(spi->gdma + GDMA_OUT_RAW, out_raw,
+@@ -494,10 +507,22 @@
+ 		phase = "TX descriptor";
+ 		rmb();
+ 		out_raw = readl(spi->dma_sram + GDMA_TX_DESC);
+-		if ((out_raw & GDMA_OWNER) || !(out_raw & GDMA_DESC_EOF) ||
+-		    FIELD_GET(GDMA_LENGTH, out_raw) != len) {
++		if ((out_raw & GDMA_OWNER) ||
++		    !!(out_raw & GDMA_DESC_EOF) != !tail ||
++		    FIELD_GET(GDMA_LENGTH, out_raw) != head) {
+ 			ret = -EIO;
+ 			goto abort;
++		}
++		if (tail) {
++			phase = "TX tail descriptor";
++			ret = readl_poll_timeout_atomic(spi->dma_sram + GDMA_TX_DESC2,
++				out_raw, !(out_raw & GDMA_OWNER), 1, 1000);
++			if (ret || !(out_raw & GDMA_DESC_EOF) ||
++			    FIELD_GET(GDMA_LENGTH, out_raw) != tail ||
++			    (readl(spi->gdma + GDMA_OUT_RAW) & GDMA_OUT_ERROR)) {
++				ret = ret ? ret : -EIO;
++				goto abort;
++			}
+ 		}
+ 		if (rx) {
+ 			phase = "RX EOF";

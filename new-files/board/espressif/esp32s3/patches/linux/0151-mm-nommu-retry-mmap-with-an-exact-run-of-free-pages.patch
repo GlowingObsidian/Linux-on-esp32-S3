@@ -1,0 +1,161 @@
+Subject: [PATCH] mm: nommu: retry mmap with an exact run of free pages
+
+Keep the standard allocator first for alignment and reclaim. If it fails,
+allow the no-MMU mmap copy path to combine neighboring free buddy blocks
+without expanding the mapping to a power-of-two boundary.
+
+--- a/mm/Kconfig
++++ b/mm/Kconfig
+@@ -808,6 +808,15 @@
+ 	  mappings, or writable executable mappings. It can increase file I/O
+ 	  when executable bytes are read again rather than using a shared copy.
+ 
++config NOMMU_EXACT_MMAP
++	bool "Find exact free ranges for large no-MMU mappings"
++	depends on !MMU && FLATMEM && !NUMA && !HIGHMEM && !DEBUG_PAGEALLOC
++	help
++	  If a costly private mmap allocation fails, look for adjacent
++	  free buddy blocks that can satisfy the exact mapping size.
++	  To bound scan time under the zone lock, use this fallback
++	  only for a Normal zone spanning at most 16 MiB.
++
+ config NOMMU_INITIAL_TRIM_EXCESS
+ 	int "Turn on mmap() excess space trimming before booting"
+ 	depends on !MMU
+--- a/mm/internal.h
++++ b/mm/internal.h
+@@ -918,6 +918,13 @@
+ 	alloc_hooks(__alloc_frozen_pages_noprof(__VA_ARGS__))
+ void free_frozen_pages(struct page *page, unsigned int order);
+ void free_unref_folios(struct folio_batch *fbatch);
++
++#ifdef CONFIG_NOMMU_EXACT_MMAP
++void *alloc_nommu_mmap_noprof(size_t size, gfp_t gfp_mask) __alloc_size(1);
++#define alloc_nommu_mmap(...) alloc_hooks(alloc_nommu_mmap_noprof(__VA_ARGS__))
++#else
++#define alloc_nommu_mmap(...) alloc_pages_exact(__VA_ARGS__)
++#endif
+ 
+ #ifdef CONFIG_NUMA
+ struct page *alloc_frozen_pages_noprof(gfp_t, unsigned int order);
+--- a/mm/nommu.c
++++ b/mm/nommu.c
+@@ -978,7 +978,7 @@
+ 
+ 	if (nommu_reclaim_exec_cache(vma) && order > PAGE_ALLOC_COSTLY_ORDER)
+ 		gfp |= __GFP_RETRY_MAYFAIL;
+-	base = alloc_pages_exact(total << PAGE_SHIFT, gfp);
++	base = alloc_nommu_mmap(total << PAGE_SHIFT, gfp);
+ 	if (!base)
+ 		goto enomem;
+ 
+--- a/mm/page_alloc.c
++++ b/mm/page_alloc.c
+@@ -53,6 +53,7 @@
+ #include <linux/khugepaged.h>
+ #include <linux/delayacct.h>
+ #include <linux/cacheinfo.h>
++#include <linux/sizes.h>
+ #include <linux/pgalloc_tag.h>
+ #include <asm/div64.h>
+ #include "internal.h"
+@@ -5552,6 +5553,99 @@
+ 	return make_alloc_exact(addr, order, size);
+ }
+ EXPORT_SYMBOL(alloc_pages_exact_noprof);
++
++#ifdef CONFIG_NOMMU_EXACT_MMAP
++/*
++ * A no-MMU mapping needs adjacent pages. Join neighboring free buddy
++ * blocks under the zone lock and initialize the resulting pages normally.
++ */
++void *alloc_nommu_mmap_noprof(size_t size, gfp_t gfp_mask)
++{
++	struct zone *zone = &NODE_DATA(0)->node_zones[ZONE_NORMAL];
++	unsigned int order = get_order(size);
++	unsigned long nr = DIV_ROUND_UP(size, PAGE_SIZE);
++	unsigned long start = 0, span = 0, pfn, block_pages, flags;
++	struct page *page, *next;
++	LIST_HEAD(claimed);
++	void *base;
++
++	if (order <= PAGE_ALLOC_COSTLY_ORDER || order > MAX_PAGE_ORDER ||
++	    zone->spanned_pages > (SZ_16M >> PAGE_SHIFT))
++		return alloc_pages_exact_noprof(size, gfp_mask);
++
++	base = alloc_pages_exact_noprof(size, gfp_mask | __GFP_NOWARN);
++	if (base)
++		return base;
++
++	gfp_mask = current_gfp_context(gfp_mask & gfp_allowed_mask);
++	spin_lock_irqsave(&zone->lock, flags);
++	for (pfn = zone->zone_start_pfn; pfn < zone_end_pfn(zone);
++	     pfn += block_pages) {
++		block_pages = 1;
++		if (pfn_valid(pfn)) {
++			page = pfn_to_page(pfn);
++			if (PageBuddy(page) && page_zone(page) == zone) {
++				block_pages = 1UL << buddy_order(page);
++				if (migratetype_is_mergeable(get_pageblock_migratetype(page))) {
++					if (!span)
++						start = pfn;
++					span += block_pages;
++					if (span >= nr)
++						break;
++					continue;
++				}
++			}
++		}
++		span = 0;
++	}
++	if (span < nr ||
++	    !zone_watermark_ok(zone, 0, min_wmark_pages(zone) + nr,
++			       ZONE_NORMAL, 0))
++		goto unlock;
++
++	for (pfn = start; pfn < start + nr; pfn += 1UL << order) {
++		unsigned int free_order;
++		int mt;
++
++		page = pfn_to_page(pfn);
++		free_order = buddy_order(page);
++		mt = get_pageblock_migratetype(page);
++		order = min(free_order, (unsigned int)ilog2(start + nr - pfn));
++		page_del_and_expand(zone, page, order, free_order, mt);
++		if (unlikely(check_new_pages(page, order)))
++			goto undo;
++
++		set_page_private(page, order);
++		list_add_tail(&page->buddy_list, &claimed);
++	}
++	__count_zid_vm_events(PGALLOC, ZONE_NORMAL, nr);
++	spin_unlock_irqrestore(&zone->lock, flags);
++
++	list_for_each_entry_safe(page, next, &claimed, buddy_list) {
++		order = page_private(page);
++		list_del_init(&page->buddy_list);
++		prep_new_page(page, order, gfp_mask, 0);
++		set_page_refcounted(page);
++		trace_mm_page_alloc(page, order, gfp_mask, gfp_migratetype(gfp_mask));
++		if (order)
++			split_page(page, order);
++	}
++	return page_address(pfn_to_page(start));
++
++undo:
++	/* Quarantine the bad block as the normal allocator does. */
++	list_for_each_entry_safe(page, next, &claimed, buddy_list) {
++		order = page_private(page);
++		list_del_init(&page->buddy_list);
++		set_page_private(page, 0);
++		__free_one_page(page, page_to_pfn(page), zone, order,
++				get_pageblock_migratetype(page), FPI_NONE);
++	}
++unlock:
++	spin_unlock_irqrestore(&zone->lock, flags);
++	return NULL;
++}
++#endif
+ 
+ /**
+  * alloc_pages_exact_nid - allocate an exact number of physically-contiguous

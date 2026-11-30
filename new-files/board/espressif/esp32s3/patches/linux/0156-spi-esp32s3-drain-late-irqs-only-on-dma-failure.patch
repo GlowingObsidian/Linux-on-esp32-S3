@@ -1,0 +1,30 @@
+Subject: [PATCH] spi: esp32s3: drain late IRQs only on DMA failure
+
+On SMP Xtensa, synchronize_irq() waits for redirect work through
+irq_work_sync(), which calls synchronize_rcu() even when no work is
+pending. This adds about 19 ms to each successful 3840-byte LCD chunk
+on the Nano ESP32.
+
+The handler masks the source before completing and makes no further
+accesses to the transfer. Drain the IRQ when the master fails to start
+or the completion times out, before resetting the controller. Keep
+all FIFO and descriptor checks on the normal path.
+
+--- a/drivers/spi/spi-esp32.c
++++ b/drivers/spi/spi-esp32.c
+@@ -463,8 +463,13 @@
+ 			ret = -ETIMEDOUT;
+ 		spi_done = ktime_get();
+ 		esp32_spi_write(spi, SPI_DMA_INT_ENA_REG, 0);
+-		/* Do not let an in-flight handler complete a later transaction. */
+-		synchronize_irq(spi->irq);
++		/*
++		 * The handler masks the source before completing and does not
++		 * touch the transfer after signaling. Drain a possibly late
++		 * handler on timeout or start failure before resetting SPI.
++		 */
++		if (ret)
++			synchronize_irq(spi->irq);
+ 		if (esp32_spi_read(spi, SPI_DMA_INT_RAW_REG) & SPI_DMA_FIFO_ERRORS) {
+ 			phase = "SPI FIFO error";
+ 			ret = -EIO;

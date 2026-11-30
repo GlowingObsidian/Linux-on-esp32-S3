@@ -1,0 +1,577 @@
+diff --git a/src/ID_PM.c b/src/ID_PM.c
+index 367f026..0db2429 100644
+--- a/src/ID_PM.c
++++ b/src/ID_PM.c
+@@ -2,6 +2,7 @@
+ #include "ID_PM.h"
+ 
+ #include <stdio.h>
++#include <stdlib.h>
+ #include <string.h>
+ 
+ #include "WG_COMPAT.h"
+@@ -19,6 +20,9 @@ static int WG_PagesPath(char *destination, size_t destination_size,
+ int WG_PagesOpen(wg_pages_t *pages, const wg_data_set_t *data_set)
+ {
+     char path[1200];
++    uint8_t header[6];
++    size_t capacity = 0;
++    size_t page;
+ 
+     if (pages == NULL || data_set == NULL || data_set->pages == NULL)
+     {
+@@ -26,14 +30,27 @@ int WG_PagesOpen(wg_pages_t *pages, const wg_data_set_t *data_set)
+     }
+     memset(pages, 0, sizeof(*pages));
+     if (!WG_PagesPath(path, sizeof(path), data_set)
+-        || !WG_LoadFile(path, &pages->file))
++        || (pages->file = WG_OpenFile(path, "rb")) == NULL)
+     {
+         return 0;
+     }
+-    if (pages->file.size < 6U
+-        || WG_ReadLE16(pages->file.data) != data_set->page_count
+-        || WG_ReadLE16(pages->file.data + 2U) != data_set->sprite_start
+-        || WG_ReadLE16(pages->file.data + 4U) != data_set->sound_start)
++    if (fread(header, 1, sizeof(header), pages->file) != sizeof(header)
++        || WG_ReadLE16(header) != data_set->page_count
++        || WG_ReadLE16(header + 2U) != data_set->sprite_start
++        || WG_ReadLE16(header + 4U) != data_set->sound_start)
++    {
++        WG_PagesClose(pages);
++        return 0;
++    }
++    for (page = 0; page < data_set->page_count; ++page)
++    {
++        if (data_set->pages[page].length > capacity)
++        {
++            capacity = data_set->pages[page].length;
++        }
++    }
++    pages->page_buffer = (uint8_t *)malloc(capacity);
++    if (pages->page_buffer == NULL)
+     {
+         WG_PagesClose(pages);
+         return 0;
+@@ -48,7 +65,13 @@ void WG_PagesClose(wg_pages_t *pages)
+     {
+         return;
+     }
+-    WG_FreeFile(&pages->file);
++    if (pages->file != NULL)
++    {
++        fclose(pages->file);
++        pages->file = NULL;
++    }
++    free(pages->page_buffer);
++    pages->page_buffer = NULL;
+     pages->data_set = NULL;
+ }
+ 
+@@ -66,12 +89,13 @@ int WG_PagesGet(const wg_pages_t *pages, size_t page,
+     *size = 0;
+     entry = &pages->data_set->pages[page];
+     if (entry->offset == 0 || entry->length == 0
+-        || (size_t)entry->offset > pages->file.size
+-        || (size_t)entry->length > pages->file.size - (size_t)entry->offset)
++        || fseek(pages->file, entry->offset, SEEK_SET) != 0
++        || fread(pages->page_buffer, 1, entry->length, pages->file) != entry->length)
+     {
+         return 0;
+     }
+-    *data = pages->file.data + entry->offset;
++    /* Borrowed until the next lookup on this open page file. */
++    *data = pages->page_buffer;
+     *size = entry->length;
+     return 1;
+ }
+diff --git a/src/ID_PM.h b/src/ID_PM.h
+index d522c57..9c9114d 100644
+--- a/src/ID_PM.h
++++ b/src/ID_PM.h
+@@ -9,7 +9,8 @@
+ 
+ typedef struct wg_pages
+ {
+-    wg_file_buffer_t file;
++    FILE *file;
++    uint8_t *page_buffer;
+     const wg_data_set_t *data_set;
+ } wg_pages_t;
+ 
+diff --git a/src/WG_AUDIO.c b/src/WG_AUDIO.c
+index 6e5b04f..7dfc6d5 100644
+--- a/src/WG_AUDIO.c
++++ b/src/WG_AUDIO.c
+@@ -17,6 +17,14 @@ static int WG_AudioPath(char *destination, size_t destination_size,
+ 
+ int WG_AudioOpen(wg_audio_t *audio, const wg_data_set_t *data_set)
+ {
++#ifdef WG_NANO_NO_AUDIO
++    if (audio == NULL || data_set == NULL)
++    {
++        return 0;
++    }
++    memset(audio, 0, sizeof(*audio));
++    return 1;
++#else
+     char path[1200];
+     wg_file_buffer_t header;
+     size_t index;
+@@ -64,6 +72,7 @@ failure:
+     WG_FreeFile(&header);
+     WG_AudioClose(audio);
+     return 0;
++#endif
+ }
+ 
+ void WG_AudioClose(wg_audio_t *audio)
+diff --git a/src/WG_DATA.c b/src/WG_DATA.c
+index 29f8d90..fdc01b6 100644
+--- a/src/WG_DATA.c
++++ b/src/WG_DATA.c
+@@ -236,59 +236,62 @@ static int WG_DataReadHeaderCounts(wg_data_set_t *data_set)
+ static int WG_DataReadPages(wg_data_set_t *data_set)
+ {
+     char path[1200];
+-    wg_file_buffer_t file;
+-    size_t header_size;
++    FILE *file;
++    uint8_t header[6];
++    uint8_t *table = NULL;
++    long length;
++    size_t table_size;
+     size_t index;
++    int success = 0;
+ 
+     if (!WG_DataPath(path, sizeof(path), data_set->root, "VSWAP",
+                      data_set->extension)
+-        || !WG_LoadFile(path, &file))
++        || (file = WG_OpenFile(path, "rb")) == NULL)
+     {
+         return 0;
+     }
+-    if (file.size < 6U)
++    if (fseek(file, 0, SEEK_END) != 0 || (length = ftell(file)) < 6
++        || fseek(file, 0, SEEK_SET) != 0
++        || fread(header, 1, sizeof(header), file) != sizeof(header))
+     {
+-        WG_FreeFile(&file);
+-        return 0;
++        goto cleanup;
+     }
+ 
+-    data_set->page_count = WG_ReadLE16(file.data);
+-    data_set->sprite_start = WG_ReadLE16(file.data + 2);
+-    data_set->sound_start = WG_ReadLE16(file.data + 4);
+-    header_size = 6U + (size_t)data_set->page_count * 6U;
+-    if (data_set->page_count == 0 || data_set->sprite_start > data_set->page_count
++    data_set->page_count = WG_ReadLE16(header);
++    data_set->sprite_start = WG_ReadLE16(header + 2);
++    data_set->sound_start = WG_ReadLE16(header + 4);
++    table_size = (size_t)data_set->page_count * 6U;
++    if (data_set->page_count == 0 || data_set->sprite_start > data_set->sound_start
+         || data_set->sound_start > data_set->page_count
+-        || data_set->sprite_start > data_set->sound_start
+-        || header_size > file.size)
++        || table_size > (size_t)length - sizeof(header))
+     {
+-        WG_FreeFile(&file);
+-        return 0;
++        goto cleanup;
+     }
+ 
++    table = (uint8_t *)malloc(table_size);
++    if (table == NULL || fread(table, 1, table_size, file) != table_size)
++    {
++        goto cleanup;
++    }
+     data_set->pages = (wg_page_entry_t *)calloc(data_set->page_count,
+                                                  sizeof(*data_set->pages));
+     if (data_set->pages == NULL)
+     {
+-        WG_FreeFile(&file);
+-        return 0;
++        goto cleanup;
+     }
+ 
+     for (index = 0; index < data_set->page_count; ++index)
+     {
+-        uint32_t offset = WG_ReadLE32(file.data + 6U + index * 4U);
+-        uint16_t length = WG_ReadLE16(file.data + 6U
+-                                      + (size_t)data_set->page_count * 4U
+-                                      + index * 2U);
+-        if (offset != 0 && ((size_t)offset > file.size
+-            || (size_t)length > file.size - (size_t)offset))
++        uint32_t offset = WG_ReadLE32(table + index * 4U);
++        uint16_t size = WG_ReadLE16(table + (size_t)data_set->page_count * 4U
++                                  + index * 2U);
++        if (offset != 0 && ((size_t)offset > (size_t)length
++            || size > (size_t)length - (size_t)offset))
+         {
+-            WG_FreeFile(&file);
+-            free(data_set->pages);
+-            data_set->pages = NULL;
+-            return 0;
++            goto cleanup;
+         }
+         data_set->pages[index].offset = offset;
+-        data_set->pages[index].length = length;
++        data_set->pages[index].length = size;
+     }
+ 
+     if (data_set->variant == WG_GAME_WOLF3D_FULL_GT_14
+@@ -298,15 +301,17 @@ static int WG_DataReadPages(wg_data_set_t *data_set)
+         && data_set->pages[148U].length == 1102U)
+     {
+         const wg_page_entry_t *page = &data_set->pages[148U];
++        uint8_t sprite[1102];
+         uint32_t hash = 2166136261U;
+-        size_t byte;
+ 
+-        /* The Activision/GOG archive replaces the "Call Apogee" static
+-           sprite at this page.  Its exact page fingerprint distinguishes
+-           that distribution without relying on a directory or EXE name. */
+-        for (byte = 0U; byte < page->length; ++byte)
++        if (fseek(file, page->offset, SEEK_SET) != 0
++            || fread(sprite, 1, sizeof(sprite), file) != sizeof(sprite))
++        {
++            goto cleanup;
++        }
++        for (index = 0; index < sizeof(sprite); ++index)
+         {
+-            hash ^= file.data[page->offset + byte];
++            hash ^= sprite[index];
+             hash *= 16777619U;
+         }
+         if (hash == 0xbb7adeb2U)
+@@ -314,9 +319,17 @@ static int WG_DataReadPages(wg_data_set_t *data_set)
+             data_set->edition = WG_DATA_EDITION_ACTIVISION;
+         }
+     }
++    success = 1;
+ 
+-    WG_FreeFile(&file);
+-    return 1;
++cleanup:
++    if (!success)
++    {
++        free(data_set->pages);
++        data_set->pages = NULL;
++    }
++    free(table);
++    fclose(file);
++    return success;
+ }
+ 
+ int WG_DataOpenSelected(wg_data_set_t *data_set, const char *root,
+diff --git a/src/WG_FILE.c b/src/WG_FILE.c
+index 7a01199..233e2c6 100644
+--- a/src/WG_FILE.c
++++ b/src/WG_FILE.c
+@@ -103,7 +103,7 @@ static FILE *WG_OpenFileCaseInsensitive(const char *path, const char *mode)
+ }
+ #endif
+ 
+-static FILE *WG_OpenFile(const char *path, const char *mode)
++FILE *WG_OpenFile(const char *path, const char *mode)
+ {
+ #if defined(_MSC_VER) && _MSC_VER >= 1400
+     FILE *stream = NULL;
+diff --git a/src/WG_FILE.h b/src/WG_FILE.h
+index 7af249a..e1d65ae 100644
+--- a/src/WG_FILE.h
++++ b/src/WG_FILE.h
+@@ -3,6 +3,7 @@
+ 
+ #include <stddef.h>
+ #include <stdint.h>
++#include <stdio.h>
+ 
+ typedef struct wg_file_buffer
+ {
+@@ -10,6 +11,7 @@ typedef struct wg_file_buffer
+     size_t size;
+ } wg_file_buffer_t;
+ 
++FILE *WG_OpenFile(const char *path, const char *mode);
+ int WG_FileExists(const char *path);
+ int WG_LoadFile(const char *path, wg_file_buffer_t *buffer);
+ int WG_WriteFile(const char *path, const void *data, size_t size);
+diff --git a/src/WG_GRAPHICS.c b/src/WG_GRAPHICS.c
+index 68f7cbd..a55ddbc 100644
+--- a/src/WG_GRAPHICS.c
++++ b/src/WG_GRAPHICS.c
+@@ -45,6 +45,7 @@ static int WG_GraphicsPath(char *destination, size_t destination_size,
+ int WG_GraphicsOpen(wg_graphics_t *graphics, const wg_data_set_t *data_set)
+ {
+     char path[1200];
++    long graph_length;
+     wg_file_buffer_t dictionary;
+     wg_file_buffer_t header;
+     size_t index;
+@@ -91,15 +92,18 @@ int WG_GraphicsOpen(wg_graphics_t *graphics, const wg_data_set_t *data_set)
+     }
+ 
+     if (!WG_GraphicsPath(path, sizeof(path), data_set, "VGAGRAPH")
+-        || !WG_LoadFile(path, &graphics->graph))
++        || (graphics->graph = WG_OpenFile(path, "rb")) == NULL
++        || fseek(graphics->graph, 0, SEEK_END) != 0
++        || (graph_length = ftell(graphics->graph)) < 0)
+     {
+         goto failure;
+     }
+ 
++    graphics->graph_size = (size_t)graph_length;
+     for (index = 0; index < graphics->offset_count; ++index)
+     {
+         uint32_t offset = graphics->offsets[index];
+-        if (offset != WG_SPARSE_OFFSET && (size_t)offset > graphics->graph.size)
++        if (offset != WG_SPARSE_OFFSET && (size_t)offset > graphics->graph_size)
+         {
+             goto failure;
+         }
+@@ -151,7 +155,10 @@ void WG_GraphicsClose(wg_graphics_t *graphics)
+     }
+     free(graphics->offsets);
+     free(graphics->pictures);
+-    WG_FreeFile(&graphics->graph);
++    if (graphics->graph != NULL)
++    {
++        fclose(graphics->graph);
++    }
+     memset(graphics, 0, sizeof(*graphics));
+ }
+ 
+@@ -190,17 +197,26 @@ int WG_GraphicsDecodeChunk(const wg_graphics_t *graphics, size_t chunk,
+ 
+     start = graphics->offsets[chunk];
+     end = graphics->offsets[next];
+-    if (end < start || end > graphics->graph.size)
++    if (end < start || end > graphics->graph_size)
++    {
++        return 0;
++    }
++    uint8_t *compressed = (uint8_t *)malloc(end - start);
++    if (compressed == NULL)
+     {
+         return 0;
+     }
++    if (fseek(graphics->graph, start, SEEK_SET) != 0
++        || fread(compressed, 1, end - start, graphics->graph) != end - start)
++    {
++        free(compressed);
++        return 0;
++    }
+     if ((graphics->variant == WG_GAME_WOLF3D_FULL_GT_14 && chunk == 135U)
+         || (WG_DataUsesApogeeWolfGraphics(graphics->variant)
+             && chunk == 147U))
+     {
+-        /* The generated headers give TILE8 an implicit size. Keep it bounded;
+-           unlike the original routine, Huffman expansion must never read into
+-           the following chunk if a particular data revision disagrees. */
++        /* TILE8 has an implicit expanded size. */
+         expanded_size = 72U * 8U * 8U;
+         payload_offset = 0;
+     }
+@@ -208,28 +224,23 @@ int WG_GraphicsDecodeChunk(const wg_graphics_t *graphics, size_t chunk,
+     {
+         if (end - start < 4U)
+         {
++            free(compressed);
+             return 0;
+         }
+-        expanded_size = WG_ReadLE32(graphics->graph.data + start);
++        expanded_size = WG_ReadLE32(compressed);
+         payload_offset = 4U;
+     }
+-    if (expanded_size == 0)
+-    {
+-        return 0;
+-    }
+-
+-    output = (uint8_t *)malloc(expanded_size);
+-    if (output == NULL)
+-    {
+-        return 0;
+-    }
+-    if (!WG_HuffmanExpand(graphics->graph.data + start + payload_offset,
+-                          end - start - payload_offset, output, expanded_size,
+-                          graphics->dictionary))
++    output = expanded_size ? (uint8_t *)malloc(expanded_size) : NULL;
++    if (output == NULL
++        || !WG_HuffmanExpand(compressed + payload_offset,
++                             end - start - payload_offset, output,
++                             expanded_size, graphics->dictionary))
+     {
++        free(compressed);
+         free(output);
+         return 0;
+     }
++    free(compressed);
+ 
+     *decoded = output;
+     *decoded_size = expanded_size;
+@@ -454,49 +465,20 @@ int WG_GraphicsDecodeScreenWithPalette(const wg_graphics_t *graphics,
+                                        uint8_t framebuffer[320 * 200],
+                                        uint8_t palette[256 * 3])
+ {
+-    size_t next;
+-    size_t start;
+-    size_t end;
+     uint8_t *planar = NULL;
+     uint8_t *vga_palette = NULL;
++    size_t planar_size;
+     size_t palette_size;
+     size_t index;
+ 
+     if (graphics == NULL || framebuffer == NULL || palette == NULL
+-        || screen_chunk + 1U >= graphics->offset_count)
+-    {
+-        return 0;
+-    }
+-    next = screen_chunk + 1U;
+-    while (next < graphics->offset_count
+-           && graphics->offsets[next] == WG_SPARSE_OFFSET)
+-    {
+-        ++next;
+-    }
+-    if (graphics->offsets[screen_chunk] == WG_SPARSE_OFFSET
+-        || next >= graphics->offset_count)
+-    {
+-        return 0;
+-    }
+-    start = graphics->offsets[screen_chunk];
+-    end = graphics->offsets[next];
+-    if (end < start || end > graphics->graph.size || end - start < 4U
+-        || WG_ReadLE32(graphics->graph.data + start) != 320U * 200U)
+-    {
+-        return 0;
+-    }
+-
+-    /* CA_CacheScreen's screenhack expands four consecutive 80x200 VGA
+-       planes directly into the four hardware planes. */
+-    planar = (uint8_t *)malloc(320U * 200U);
+-    if (planar == NULL
+-        || !WG_HuffmanExpand(graphics->graph.data + start + 4U,
+-                             end - start - 4U, planar, 320U * 200U,
+-                             graphics->dictionary))
++        || !WG_GraphicsDecodeChunk(graphics, screen_chunk, &planar, &planar_size)
++        || planar_size != 320U * 200U)
+     {
+         free(planar);
+         return 0;
+     }
++    /* CA_CacheScreen stores four consecutive 80x200 VGA planes. */
+     for (index = 0U; index < 320U * 200U; ++index)
+     {
+         size_t x = index % 320U;
+diff --git a/src/WG_GRAPHICS.h b/src/WG_GRAPHICS.h
+index 2814ee7..3e010bb 100644
+--- a/src/WG_GRAPHICS.h
++++ b/src/WG_GRAPHICS.h
+@@ -16,7 +16,8 @@ typedef struct wg_graphics
+     size_t offset_count;
+     struct wg_picture_dimensions *pictures;
+     size_t picture_count;
+-    wg_file_buffer_t graph;
++    FILE *graph;
++    size_t graph_size;
+ } wg_graphics_t;
+ 
+ typedef struct wg_picture_dimensions
+diff --git a/src/WG_RENDERER.c b/src/WG_RENDERER.c
+index c38ef75..eb63cf6 100644
+--- a/src/WG_RENDERER.c
++++ b/src/WG_RENDERER.c
+@@ -35,13 +35,12 @@ int WG_WallCacheLoad(wg_wall_cache_t *cache, const wg_pages_t *pages)
+     memset(cache, 0, sizeof(*cache));
+     cache->count = pages->data_set->sprite_start;
+     if (cache->count == 0U
+-        || cache->count > SIZE_MAX / (WG_TEXTURE_SIZE * WG_TEXTURE_SIZE))
++        || cache->count > SIZE_MAX / sizeof(*cache->pixels))
+     {
+         cache->count = 0;
+         return 0;
+     }
+-    cache->pixels = (uint8_t *)calloc(
+-        cache->count, WG_TEXTURE_SIZE * WG_TEXTURE_SIZE);
++    cache->pixels = (uint8_t **)calloc(cache->count, sizeof(*cache->pixels));
+     if (cache->pixels == NULL)
+     {
+         cache->count = 0;
+@@ -54,9 +53,9 @@ int WG_WallCacheLoad(wg_wall_cache_t *cache, const wg_pages_t *pages)
+         {
+             continue;
+         }
+-        if (!WG_DecodeWall(pages, wall,
+-                           cache->pixels
+-                           + wall * WG_TEXTURE_SIZE * WG_TEXTURE_SIZE))
++        cache->pixels[wall] = (uint8_t *)malloc(WG_TEXTURE_SIZE * WG_TEXTURE_SIZE);
++        if (cache->pixels[wall] == NULL
++            || !WG_DecodeWall(pages, wall, cache->pixels[wall]))
+         {
+             WG_WallCacheFree(cache);
+             return 0;
+@@ -71,6 +70,10 @@ void WG_WallCacheFree(wg_wall_cache_t *cache)
+     {
+         return;
+     }
++    for (size_t wall = 0; wall < cache->count; ++wall)
++    {
++        free(cache->pixels[wall]);
++    }
+     free(cache->pixels);
+     cache->pixels = NULL;
+     cache->count = 0;
+@@ -139,6 +142,7 @@ int WG_RenderStaticView(
+                0x19, tables->view_width);
+     }
+ 
++    static const uint8_t empty_texture[WG_TEXTURE_SIZE * WG_TEXTURE_SIZE];
+     for (pixel = 0; pixel < tables->view_width; ++pixel)
+     {
+         const uint8_t *texture;
+@@ -147,9 +151,11 @@ int WG_RenderStaticView(
+         {
+             return 0;
+         }
+-        texture = walls->pixels
+-                  + hits[pixel].wall_page
+-                    * WG_TEXTURE_SIZE * WG_TEXTURE_SIZE;
++        texture = walls->pixels[hits[pixel].wall_page];
++        if (texture == NULL)
++        {
++            texture = empty_texture;
++        }
+         if (!WG_ScaleWallPost(framebuffer, view_x, view_y,
+                               tables->view_width, view_height,
+                               pixel, 1, texture,
+diff --git a/src/WG_RENDERER.h b/src/WG_RENDERER.h
+index e3174de..505d06f 100644
+--- a/src/WG_RENDERER.h
++++ b/src/WG_RENDERER.h
+@@ -14,7 +14,7 @@
+ 
+ typedef struct wg_wall_cache
+ {
+-    uint8_t *pixels;
++    uint8_t **pixels;
+     size_t count;
+ } wg_wall_cache_t;
+ 
+diff --git a/src/WL_GAME.c b/src/WL_GAME.c
+index f0ca8dc..ddf2263 100644
+--- a/src/WL_GAME.c
++++ b/src/WL_GAME.c
+@@ -304,6 +304,10 @@ static wg_item_type_t WG_StaticItem(unsigned type)
+     }
+ }
+ 
++/* Keep the long door scan out of the Xtensa hardware-loop expansion. */
++#if defined(__XTENSA__) && defined(__GNUC__)
++__attribute__((optimize("no-branch-count-reg")))
++#endif
+ int WG_LevelBuildForVariant(const wg_map_t *map, wg_difficulty_t difficulty,
+                             wg_game_variant_t variant, uint8_t random_index,
+                             wg_level_t *level)

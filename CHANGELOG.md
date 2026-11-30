@@ -2,14 +2,28 @@
 
 Releases carry one flashable `.bin` for a 16 MB / 8 MB-PSRAM ESP32-S3. Full
 notes and the binaries are on the
-[releases page](https://github.com/paulneja/Linux-on-esp32-S3/releases).
+[releases page](https://github.com/GlowingObsidian/Linux-on-esp32-S3/releases).
 
-## Unreleased — the buses move to the Nano's pins, plus a panel and a temperature sensor
+## 0.11.0-rc3 — ST7789 PSRAM DMA and guarded flash (2026-11-30)
 
-**In the tree, not yet built or flashed.** Everything below is design and code;
-the release is cut once a build and a board run back it. No version number is
-claimed for it yet, so the packaging step still stamps images `0.10.0` until
-this heading gets one.
+- Enable the 240×240 ST7789 framebuffer and TFT login console on the Nano,
+  with 180° rotation and a parallel UART console. Send every panel command
+  and pixel through SPI2 GDMA from PSRAM.
+- Coordinate SPI2 DMA and guarded NOR access, and apply the ESP32-S3
+  CACHE-126 workaround to manual D-cache writebacks. A cold boot and
+  restart with the USB hub passed. The board completed 200 redraws during
+  five verified JFFS2 writes, with Wi-Fi associated and zero DMA errors.
+- Support an external device tree and a paired kernel/DTB upgrade for the
+  matching factory layout. Improve no-MMU contiguous allocations and
+  release unused sysfs dentries.
+- Package a 16 MiB Nano factory image and a separate Wolfenstein port
+  with USB HID, an FPS counter and PNG screenshots saved in RAM.
+- Package a separate experimental 26.67 MHz panel DTB. The 13.33 MHz
+  factory setting follows the panel's published timing.
+
+## Earlier Nano porting notes
+
+These notes describe the earlier display and flash-root profiles.
 
 - **I2C is on A4/A5 and SPI on D10-D13**, which is where a Nano's own pinout
   puts them. I2C was bit-banged on GPIO6/7 (D3/D4) and SPI2 was on GPIO10-13

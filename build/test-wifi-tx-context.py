@@ -161,6 +161,42 @@ elif 'static int blob_process_packet(' in s:
 else:
     # Run the same context assertion on the pre-fix transport.
     code=shim+fun('blob_write_packet')+'\nint main(void){atomic_depth=2;blob_write_packet(&hw.adapter,packet(32,1,1));}\nstatic void blob_tx_work(struct work_struct*w){}\n'
+if 'static int blob_enqueue_tx(' in s:
+    declarations = """
+struct esp_skb_cb { void *priv; };
+#define BUILD_BUG_ON(x) _Static_assert(!(x), "skb cb overlap")
+#define module_param_named(...)
+#define MODULE_PARM_DESC(...)
+static bool wifi_tx_raw;
+static bool fail_linearize;
+static int skb_linearize(struct sk_buff *skb) { return fail_linearize ? -ENOMEM : 0; }
+"""
+    kinds = s[s.index('enum blob_tx_kind {'):s.index('static void blob_tx_work(struct work_struct *work)\n{')]
+    code = code.replace('struct sk_buff *next;', 'struct sk_buff *next; unsigned char cb[48];', 1)
+    code = code.replace('static int blob_process_packet(', declarations + kinds +
+                        fun('blob_transmit_data') + 'static int blob_process_packet(', 1)
+    code = code.replace('static int blob_write_packet(', fun('blob_enqueue_tx') +
+                        fun('esp_blob_try_tx_raw') + 'static int blob_write_packet(', 1)
+    code = code.replace('if(check_payload){assert(n==32-sizeof(struct esp_payload_header));',
+        'if(check_payload==2){assert(n==32 && *(unsigned char*)data==0x5a && (uintptr_t)data % 4 == 1);}'
+        'else if(check_payload){assert(n==32-sizeof(struct esp_payload_header));', 1)
+    cases = """
+ int result=17;unsigned frames_before=frames,free_before=freed;
+ hw.tx_stopping=false;hw.tx_paused=false;g_blob=&hw;
+ struct sk_buff *raw=packet(33,0,0);raw->data++;raw->len--;raw->data[0]=0x5a;
+ assert(!esp_blob_try_tx_raw(&hw.adapter,raw,&result) && result==17);
+ wifi_tx_raw=true;atomic_depth=1;
+ assert(esp_blob_try_tx_raw(&hw.adapter,raw,&result) && result==0);
+ atomic_depth=0;wifi_tx_raw=false;check_payload=2;
+ assert(frames==frames_before && hw.tx_data_pending==1);run();
+ assert(frames==frames_before+1 && freed==free_before+1 && !hw.tx_data_pending);
+ wifi_tx_raw=true;fail_linearize=true;
+ assert(esp_blob_try_tx_raw(&hw.adapter,packet(32,0,0),&result) && result==-ENOMEM);
+ assert(freed==free_before+2 && frames==frames_before+1 && !scheduled);
+ check_payload=0;wifi_tx_raw=false;
+ puts("PASS raw TX preserves unaligned bytes and consumes each skb once");
+"""
+    code = code.replace(' puts("PASS:', cases + ' puts("PASS:', 1)
 if 'wifi_time_record(' in s:
     timing_shim = '''
 typedef uint64_t u64;
@@ -171,7 +207,7 @@ static void wifi_time_record(int kind, u64 start) {}
 static void wifi_time_enqueue(struct sk_buff *skb) {}
 #define wifi_time_dequeue(skb, ...) ((void)(skb))
 '''
-    code = code.replace(shim, shim + timing_shim, 1)
+    code = code.replace('static unsigned long jiffies;', 'static unsigned long jiffies;'+timing_shim, 1)
 if 'wifi_tx_cpu' in s:
     code=code.replace('static bool queue_work_on(', 'static unsigned wifi_tx_cpu, hires_waits; static bool wifi_retry_hires;\n#define ms_to_ktime(v) (v)\n#define wait_event_hrtimeout(w,c,t) (hires_waits++,wait_event_timeout(w,c,t))\nstatic bool queue_work_on(',1)
     code=code.replace('assert(cpu==0);scheduled=1;', 'assert(cpu==wifi_tx_cpu);scheduled=1;')

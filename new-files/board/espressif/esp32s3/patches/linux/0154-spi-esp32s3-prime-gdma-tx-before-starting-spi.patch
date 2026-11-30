@@ -1,0 +1,72 @@
+Subject: [PATCH] spi: esp32s3: prime GDMA TX before starting SPI
+
+A 20 MHz transfer on the Nano reported SPI TX FIFO underrun with
+the GDMA peripheral-side L3 FIFO full in the failure snapshot. Close
+the startup race by waiting for that FIFO before starting the SPI
+clock. Use the L3 count and depth documented in the ESP32-S3 TRM.
+Follow ESP-IDF spi_hal_prepare_data for the DMA TX and RX FIFO
+reset sequence. Keep the existing completion and error checks.
+
+--- a/drivers/spi/spi-esp32.c
++++ b/drivers/spi/spi-esp32.c
+@@ -95,7 +95,7 @@
+ #define SPI_MST_CLK_SEL			BIT(2)
+ 
+ 
+-/* S3 GDMA pair 0, exclusively assigned by the SD profile. OUT is TX, IN RX.
++/* S3 GDMA pair 0, exclusively assigned to SPI2. OUT is TX, IN RX.
+  * Bounce buffers and descriptors stay in uncached internal SRAM; Linux RAM
+  * (PSRAM) is never exposed directly to this DMA master.
+  */
+@@ -112,6 +112,8 @@
+ #define GDMA_IN_BURST  (BIT(2) | BIT(3))
+ #define GDMA_OUT_BURST (BIT(4) | BIT(5))
+ #define GDMA_OUT_STATUS 0x078
++#define GDMA_OUT_FIFO_L3_COUNT GENMASK(22, 18)
++#define GDMA_OUT_FIFO_L3_DEPTH 16
+ #define GDMA_OUT_RAW   0x068
+ #define GDMA_OUT_CLR   0x074
+ #define GDMA_OUT_LINK  0x080
+@@ -405,8 +407,10 @@
+ 		if (ret)
+ 			return ret;
+ 		esp32_spi_dma_reset(spi);
+-		esp32_spi_write(spi, SPI_DMA_CONF_REG,
+-			SPI_RX_AFIFO_RST | SPI_BUF_AFIFO_RST | SPI_DMA_AFIFO_RST);
++		/* Pulse the DMA FIFOs used by this transaction, as in spi_hal. */
++		esp32_spi_write(spi, SPI_DMA_CONF_REG, SPI_DMA_MASTER_FLAGS |
++			SPI_DMA_AFIFO_RST | (rx ? SPI_RX_AFIFO_RST : 0));
++		esp32_spi_write(spi, SPI_DMA_CONF_REG, SPI_DMA_MASTER_FLAGS);
+ 		esp32_spi_write(spi, SPI_DMA_CONF_REG,
+ 			SPI_DMA_MASTER_FLAGS | SPI_DMA_TX_ENA | (rx ? SPI_DMA_RX_ENA : 0));
+ 		if (tx)
+@@ -425,13 +429,27 @@
+ 		 */
+ 		esp32_spi_write(spi, SPI_DMA_INT_CLR_REG,
+ 			SPI_TRANS_DONE_INT | SPI_DMA_FIFO_ERRORS);
+-		esp32_spi_write(spi, SPI_DMA_INT_ENA_REG,
+-			SPI_TRANS_DONE_INT | SPI_DMA_FIFO_ERRORS);
+ 		if (rx)
+ 			writel(((spi->dma_phys + GDMA_RX_DESC) & GDMA_LINK_ADDR) |
+ 			       GDMA_IN_START, spi->gdma + GDMA_IN_LINK);
+ 		writel(((spi->dma_phys + GDMA_TX_DESC) & GDMA_LINK_ADDR) |
+ 		       GDMA_OUT_START, spi->gdma + GDMA_OUT_LINK);
++		/* GDMA can prefill its 16-byte peripheral-side FIFO before
++		 * SPI starts clocking. OUT_DONE also covers short chunks
++		 * already handed off to the SPI FIFO.
++		 */
++		phase = "TX prefill";
++		ret = readl_poll_timeout(spi->gdma + GDMA_OUT_STATUS, out_raw,
++			FIELD_GET(GDMA_OUT_FIFO_L3_COUNT, out_raw) >=
++				min_t(u32, len, GDMA_OUT_FIFO_L3_DEPTH) ||
++			(readl(spi->gdma + GDMA_OUT_RAW) &
++			 (GDMA_TX_DONE | GDMA_OUT_ERROR)), 1, 1000);
++		if (ret || (readl(spi->gdma + GDMA_OUT_RAW) & GDMA_OUT_ERROR)) {
++			ret = ret ? ret : -EIO;
++			goto abort;
++		}
++		esp32_spi_write(spi, SPI_DMA_INT_ENA_REG,
++			SPI_TRANS_DONE_INT | SPI_DMA_FIFO_ERRORS);
+ 		phase = "SPI start/IRQ";
+ 		ret = esp32_spi_start_transfer(spi);
+ 		if (!ret && !wait_for_completion_timeout(&spi->done, HZ))

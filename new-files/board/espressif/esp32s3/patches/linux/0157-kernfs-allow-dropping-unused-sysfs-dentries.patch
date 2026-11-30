@@ -1,0 +1,38 @@
+Subject: [PATCH] kernfs: allow dropping unused sysfs dentries
+
+Allow constrained systems to avoid retaining the VFS objects from a
+large /sys walk. Drop entries on their final reference only, preserving
+normal caching for other kernfs filesystems and when disabled.
+
+--- a/fs/kernfs/dir.c
++++ b/fs/kernfs/dir.c
+@@ -15,6 +15,8 @@
+ #include <linux/security.h>
+ #include <linux/hash.h>
+ #include <linux/ns_common.h>
++#include <linux/magic.h>
++#include <linux/moduleparam.h>
+ 
+ #include "kernfs-internal.h"
+ 
+@@ -1241,7 +1243,20 @@
+ 	return 0;
+ }
+ 
++/* Avoid retaining an entire sysfs walk on small NOMMU systems. */
++static bool sysfs_drop_dentries;
++module_param(sysfs_drop_dentries, bool, 0644);
++MODULE_PARM_DESC(sysfs_drop_dentries,
++                 "Discard unused sysfs dentries immediately");
++
++static int kernfs_dop_delete(const struct dentry *dentry)
++{
++	return READ_ONCE(sysfs_drop_dentries) &&
++	       dentry->d_sb->s_magic == SYSFS_MAGIC;
++}
++
+ const struct dentry_operations kernfs_dops = {
++	.d_delete	= kernfs_dop_delete,
+ 	.d_revalidate	= kernfs_dop_revalidate,
+ };
+ 

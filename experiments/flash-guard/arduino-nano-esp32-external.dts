@@ -1,0 +1,11 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+#include "arduino-nano-esp32-wifi-iram.dts"
+#include "nano-flash-partitions.dtsi"
+
+/ {
+	arduino,manufacturer = "Arduino";
+	arduino,soc-manufacturer = "Espressif Systems";
+	arduino,soc-model = "ESP32-S3";
+	arduino,cpu-core-vendor = "Cadence/Tensilica";
+	arduino,cpu-core-model = "Xtensa LX7";
+};

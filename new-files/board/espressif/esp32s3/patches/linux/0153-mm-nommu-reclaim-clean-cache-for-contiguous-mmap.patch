@@ -1,0 +1,299 @@
+Subject: [PATCH] mm: nommu: reclaim clean file cache in candidate mmap ranges
+
+Build contiguous ranges for costly copied mappings by evicting clean,
+unused file folios in the way. Use the existing page-cache eviction
+checks and claim the resulting free pages under the zone lock. Limit
+the work to three candidate ranges and one reclaim cluster.
+
+Report successful exact allocations and targeted cache eviction in
+/proc/meminfo so hardware runs can verify both steps.
+
+diff --git a/mm/Kconfig b/mm/Kconfig
+--- a/mm/Kconfig
++++ b/mm/Kconfig
+@@ -813,9 +813,9 @@
+ 	depends on !MMU && FLATMEM && !NUMA && !HIGHMEM && !DEBUG_PAGEALLOC
+ 	help
+ 	  If a costly private mmap allocation fails, look for adjacent
+-	  free buddy blocks that can satisfy the exact mapping size.
+-	  To bound scan time under the zone lock, use this fallback
+-	  only for a Normal zone spanning at most 16 MiB.
++	  free buddy blocks that can satisfy the exact mapping size. If
++	  needed, reclaim clean file cache in a candidate contiguous range.
++	  This fallback applies to a Normal zone spanning at most 16 MiB.
+ 
+ config NOMMU_INITIAL_TRIM_EXCESS
+ 	int "Turn on mmap() excess space trimming before booting"
+diff --git a/include/linux/mm.h b/include/linux/mm.h
+--- a/include/linux/mm.h
++++ b/include/linux/mm.h
+@@ -4059,6 +4059,10 @@
+ /* nommu.c */
+ extern atomic_long_t mmap_pages_allocated;
+ extern int nommu_shrink_inode_mappings(struct inode *, size_t, size_t);
++#ifdef CONFIG_NOMMU_EXACT_MMAP
++extern atomic_long_t nommu_mmap_exact_pages;
++extern atomic_long_t nommu_mmap_reclaimed_pages;
++#endif
+ 
+ /* interval_tree.c */
+ void vma_interval_tree_insert(struct vm_area_struct *node,
+diff --git a/fs/proc/meminfo.c b/fs/proc/meminfo.c
+--- a/fs/proc/meminfo.c
++++ b/fs/proc/meminfo.c
+@@ -99,6 +99,11 @@
+ #ifndef CONFIG_MMU
+ 	show_val_kb(m, "MmapCopy:       ",
+ 		    (unsigned long)atomic_long_read(&mmap_pages_allocated));
++#endif
++#ifdef CONFIG_NOMMU_EXACT_MMAP
++	/* Cumulative totals since boot. */
++	show_val_kb(m, "MmapExact:      ", atomic_long_read(&nommu_mmap_exact_pages));
++	show_val_kb(m, "MmapReclaimed:  ", atomic_long_read(&nommu_mmap_reclaimed_pages));
+ #endif
+ 
+ 	show_val_kb(m, "SwapTotal:      ", i.totalswap);
+diff --git a/mm/page_alloc.c b/mm/page_alloc.c
+--- a/mm/page_alloc.c
++++ b/mm/page_alloc.c
+@@ -50,6 +50,7 @@
+ #include <linux/ftrace.h>
+ #include <linux/lockdep.h>
+ #include <linux/psi.h>
++#include <linux/pagemap.h>
+ #include <linux/khugepaged.h>
+ #include <linux/delayacct.h>
+ #include <linux/cacheinfo.h>
+@@ -5555,52 +5556,87 @@
+ EXPORT_SYMBOL(alloc_pages_exact_noprof);
+ 
+ #ifdef CONFIG_NOMMU_EXACT_MMAP
+-/*
+- * A no-MMU mapping needs adjacent pages. Join neighboring free buddy
+- * blocks under the zone lock and initialize the resulting pages normally.
+- */
+-void *alloc_nommu_mmap_noprof(size_t size, gfp_t gfp_mask)
+-{
+-	struct zone *zone = &NODE_DATA(0)->node_zones[ZONE_NORMAL];
+-	unsigned int order = get_order(size);
+-	unsigned long nr = DIV_ROUND_UP(size, PAGE_SIZE);
+-	unsigned long start = 0, span = 0, pfn, block_pages, flags;
+-	struct page *page, *next;
+-	LIST_HEAD(claimed);
+-	void *base;
+-
+-	if (order <= PAGE_ALLOC_COSTLY_ORDER || order > MAX_PAGE_ORDER ||
+-	    zone->spanned_pages > (SZ_16M >> PAGE_SHIFT))
+-		return alloc_pages_exact_noprof(size, gfp_mask);
+-
+-	base = alloc_pages_exact_noprof(size, gfp_mask | __GFP_NOWARN);
+-	if (base)
+-		return base;
+-
+-	gfp_mask = current_gfp_context(gfp_mask & gfp_allowed_mask);
+-	spin_lock_irqsave(&zone->lock, flags);
+-	for (pfn = zone->zone_start_pfn; pfn < zone_end_pfn(zone);
+-	     pfn += block_pages) {
+-		block_pages = 1;
+-		if (pfn_valid(pfn)) {
+-			page = pfn_to_page(pfn);
+-			if (PageBuddy(page) && page_zone(page) == zone) {
+-				block_pages = 1UL << buddy_order(page);
+-				if (migratetype_is_mergeable(get_pageblock_migratetype(page))) {
+-					if (!span)
+-						start = pfn;
+-					span += block_pages;
+-					if (span >= nr)
+-						break;
+-					continue;
++atomic_long_t nommu_mmap_exact_pages;
++atomic_long_t nommu_mmap_reclaimed_pages;
++
++static bool nommu_mmap_cache_candidate(struct page *page)
++{
++	struct folio *folio = (struct folio *)page;
++
++	return !PageCompound(page) && folio_test_lru(folio) &&
++		folio_is_file_lru(folio) && !folio_test_unevictable(folio) &&
++		!folio_test_dirty(folio) && !folio_test_writeback(folio);
++}
++
++/*
++ * A zero budget searches only for free buddy blocks, with zone->lock
++ * held by the caller. The cache search is optimistic; eviction and
++ * allocation separately validate the current state of each page.
++ */
++static unsigned long nommu_mmap_find_run(struct zone *zone, unsigned long first,
++					unsigned long nr, unsigned int budget)
++{
++	unsigned long start = first, span = 0, pfn, step;
++	unsigned long end = zone_end_pfn(zone);
++	unsigned int cached = 0;
++
++	for (pfn = first; pfn < end; pfn += step) {
++		bool usable = false;
++		struct page *page;
++
++		step = 1;
++		if (!pfn_valid(pfn))
++			goto reset;
++		page = pfn_to_page(pfn);
++		if (page_zone(page) != zone)
++			goto reset;
++
++		if (PageBuddy(page)) {
++			unsigned int order = buddy_order_unsafe(page);
++
++			/* The lockless search may see an order change. */
++			if (order <= MAX_PAGE_ORDER) {
++				unsigned long pages = 1UL << order;
++
++				if (IS_ALIGNED(pfn, pages) && pages <= end - pfn) {
++					step = pages;
++					usable = true;
+ 				}
+ 			}
++		} else if (cached < budget && nommu_mmap_cache_candidate(page)) {
++			cached++;
++			usable = true;
+ 		}
++		if (usable && migratetype_is_mergeable(get_pageblock_migratetype(page))) {
++			if (!span)
++				start = pfn;
++			span += step;
++			if (span >= nr)
++				return start;
++			continue;
++		}
++reset:
+ 		span = 0;
+-	}
+-	if (span < nr ||
+-	    !zone_watermark_ok(zone, 0, min_wmark_pages(zone) + nr,
++		cached = 0;
++	}
++	return ULONG_MAX;
++}
++
++/* Claim an exact contiguous run with the same checks as a buddy allocation. */
++static void *nommu_mmap_alloc_run(struct zone *zone, unsigned long nr,
++				gfp_t gfp_mask)
++{
++	unsigned long start, pfn, flags;
++	struct page *page, *next;
++	unsigned int order;
++	LIST_HEAD(claimed);
++
++	spin_lock_irqsave(&zone->lock, flags);
++	if (!zone_watermark_ok(zone, 0, min_wmark_pages(zone) + nr,
+ 			       ZONE_NORMAL, 0))
++		goto unlock;
++	start = nommu_mmap_find_run(zone, zone->zone_start_pfn, nr, 0);
++	if (start == ULONG_MAX)
+ 		goto unlock;
+ 
+ 	for (pfn = start; pfn < start + nr; pfn += 1UL << order) {
+@@ -5630,6 +5666,7 @@
+ 		if (order)
+ 			split_page(page, order);
+ 	}
++	atomic_long_add(nr, &nommu_mmap_exact_pages);
+ 	return page_address(pfn_to_page(start));
+ 
+ undo:
+@@ -5643,6 +5680,95 @@
+ 	}
+ unlock:
+ 	spin_unlock_irqrestore(&zone->lock, flags);
++	return NULL;
++}
++
++static unsigned int nommu_mmap_evict_range(unsigned long start, unsigned long nr,
++					 unsigned int budget, gfp_t gfp_mask)
++{
++	unsigned int saved, reclaimed = 0;
++	unsigned long pfn;
++
++	fs_reclaim_acquire(gfp_mask);
++	saved = memalloc_noreclaim_save();
++	for (pfn = start; pfn < start + nr && reclaimed < budget; pfn++) {
++		struct page *page = pfn_to_page(pfn);
++		struct folio *folio;
++
++		if (!nommu_mmap_cache_candidate(page))
++			continue;
++		folio = folio_get_nontail_page(page);
++		if (!folio)
++			continue;
++		if (nommu_mmap_cache_candidate(page) && folio_trylock(folio)) {
++			if (nommu_mmap_cache_candidate(page))
++				reclaimed += mapping_evict_folio(folio_mapping(folio),
++								folio);
++			folio_unlock(folio);
++		}
++		folio_put(folio);
++	}
++	memalloc_noreclaim_restore(saved);
++	fs_reclaim_release(gfp_mask);
++	return reclaimed;
++}
++
++void *alloc_nommu_mmap_noprof(size_t size, gfp_t gfp_mask)
++{
++	struct zone *zone = &NODE_DATA(0)->node_zones[ZONE_NORMAL];
++	unsigned int order = get_order(size);
++	unsigned long nr = DIV_ROUND_UP(size, PAGE_SIZE);
++	unsigned long first = zone->zone_start_pfn;
++	unsigned int attempt, budget = SWAP_CLUSTER_MAX;
++	void *base;
++
++	if (order <= PAGE_ALLOC_COSTLY_ORDER || order > MAX_PAGE_ORDER ||
++	    zone->spanned_pages > (SZ_16M >> PAGE_SHIFT))
++		return alloc_pages_exact_noprof(size, gfp_mask);
++
++	base = alloc_pages_exact_noprof(size, gfp_mask | __GFP_NOWARN);
++	if (base)
++		return base;
++
++	gfp_mask = current_gfp_context(gfp_mask & gfp_allowed_mask);
++	base = nommu_mmap_alloc_run(zone, nr, gfp_mask);
++	if (base || !gfp_has_flags(gfp_mask, __GFP_DIRECT_RECLAIM | __GFP_FS) ||
++	    (current->flags & PF_MEMALLOC))
++		return base;
++
++	/* Return deferred free pages to the buddy before evicting caches. */
++	lru_add_drain();
++	drain_all_pages(zone);
++	base = nommu_mmap_alloc_run(zone, nr, gfp_mask);
++	if (base)
++		return base;
++
++	/*
++	 * Reclaim only within candidate ranges. Bound the work under concurrent
++	 * allocations and avoid waiting on dirty pages or active I/O.
++	 */
++	for (attempt = 0; attempt < 3 && budget; attempt++) {
++		unsigned long start;
++		unsigned int reclaimed;
++
++		cond_resched();
++		if (fatal_signal_pending(current))
++			break;
++		start = nommu_mmap_find_run(zone, first, nr, budget);
++		if (start == ULONG_MAX)
++			break;
++		first = start + nr;
++		reclaimed = nommu_mmap_evict_range(start, nr, budget, gfp_mask);
++		if (!reclaimed)
++			continue;
++
++		budget -= reclaimed;
++		atomic_long_add(reclaimed, &nommu_mmap_reclaimed_pages);
++		drain_all_pages(zone);
++		base = nommu_mmap_alloc_run(zone, nr, gfp_mask);
++		if (base)
++			return base;
++	}
+ 	return NULL;
+ }
+ #endif

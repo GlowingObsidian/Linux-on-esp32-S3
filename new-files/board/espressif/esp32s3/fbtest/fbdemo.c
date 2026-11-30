@@ -2,18 +2,8 @@
  * fbdemo -- a gears-style graphics demo for the ST7789 panel, with the frame
  * rate reported on the serial terminal.
  *
- * Why this exists. fbtest measured what the panel can do: 78.8-80.5 fps from a
- * compiled program on the same write() path micropython managed 1.4-5.4 fps
- * on. That settled the measurement question -- the bottleneck was interpreter
- * speed, never the panel -- but fbtest is a benchmark, not a demo. It draws a
- * flat fill and a sweeping bar that changes every frame, so at 80 fps the
- * screen is a blur of flashing colour and nothing is legible.
- *
- * This draws three interlocking gears instead, at a fixed and watchable rate,
- * and prints the frame rate to stdout. The panel shows the animation; the
- * serial console shows the number. Nothing is drawn into the framebuffer
- * except the gears, so the terminal stays the readable console it has always
- * been.
+ * Draw three interlocking gears and report the rate of framebuffer writes
+ * on stdout. fbtft flushes the framebuffer asynchronously over SPI.
  *
  * It is also the first real drawing code for "draw on the panel from a
  * program". A paint app needs exactly these primitives -- a line, a filled
@@ -818,28 +808,13 @@ static void sleep_us(uint32_t us)
 		usleep((useconds_t)us);
 }
 
-/* The console tty, held so the signal handler can restore text mode. A program
- * killed mid-run with the panel in KD_GRAPHICS would otherwise strand the
- * console there until a reboot. */
-static int tty_fd = -1;
-static volatile sig_atomic_t graphics_taken;
+/* Leave the framebuffer loop and restore the console on termination. */
 static volatile sig_atomic_t stop_requested;
-
-static void restore_console(void)
-{
-	if (graphics_taken && tty_fd >= 0) {
-		ioctl(tty_fd, KDSETMODE, KD_TEXT);
-		graphics_taken = 0;
-	}
-}
 
 static void on_signal(int sig)
 {
 	(void)sig;
 	stop_requested = 1;
-	/* Restore here rather than only in the main loop: the loop might be
-	 * blocked in usleep, and the console should come back immediately. */
-	restore_console();
 }
 
 static void usage(const char *argv0)
@@ -859,7 +834,10 @@ int main(int argc, char **argv)
 	int leave_graphics = 0;
 	int quiet = 0;
 	int opt;
-	int frame = 0;
+	int status = 0;
+	int tty_fd = -1;
+	int previous_mode;
+	int changed_mode = 0;
 	uint32_t start, deadline, frame_start, next_frame;
 	uint32_t report_at;
 	int frames_this_second = 0;
@@ -911,22 +889,26 @@ int main(int argc, char **argv)
 		return 1;
 	}
 
-	fb_line_px = (int)(fix.line_length / (var.bits_per_pixel / 8));
-	fb_height = (int)var.yres;
+	if (var.xres != PANEL_W || var.yres != PANEL_H || var.xoffset || var.yoffset ||
+	    var.bits_per_pixel != 16 || fix.type != FB_TYPE_PACKED_PIXELS ||
+	    fix.visual != FB_VISUAL_TRUECOLOR || var.red.offset != 11 || var.red.length != 5 ||
+	    var.green.offset != 5 || var.green.length != 6 ||
+	    var.blue.offset != 0 || var.blue.length != 5 ||
+	    fix.line_length < PANEL_W * sizeof(*fb) || fix.line_length % sizeof(*fb) ||
+	    fix.line_length > fix.smem_len / PANEL_H) {
+		fprintf(stderr, "fbdemo: expected a 240x240 RGB565 framebuffer\n");
+		close(fb_fd);
+		return 1;
+	}
+	fb_line_px = (int)(fix.line_length / sizeof(*fb));
+	fb_height = PANEL_H;
 
-	/* No mmap. fbtft_ops (fbtft-core.c:428) has no .fb_mmap -- it is
-	 * FB_DEFAULT_DEFERRED_OPS plus setcolreg and blank, and nothing else --
-	 * so mmap("/dev/fb0") returns ENODEV on this driver and always will.
-	 * The framebuffer is reached with write() and lseek(), which is what the
-	 * deferred-IO path is built for: fb_write copies into screen_buffer and
-	 * marks the damaged lines, and fbtft pushes them out over SPI on its own
-	 * schedule.
-	 *
-	 * The frame buffer is allocated once and reused, so the draw loops do no
-	 * allocation at all. */
+	/* Write via fbdev on NOMMU. The driver queues dirty scanlines for SPI.
+	 * Reuse one buffer, including any padding in the framebuffer stride.
+	 */
 	size_t frame_bytes = (size_t)fix.line_length * (size_t)var.yres;
 
-	fb = malloc(frame_bytes);
+	fb = calloc(1, frame_bytes);
 	if (!fb) {
 		fprintf(stderr, "fbdemo: malloc %u: %s\n", (unsigned)frame_bytes,
 			strerror(errno));
@@ -934,30 +916,32 @@ int main(int argc, char **argv)
 		return 1;
 	}
 
+	/* Install handlers before switching the foreground VT to graphics. */
+	signal(SIGINT, on_signal);
+	signal(SIGTERM, on_signal);
+	signal(SIGHUP, on_signal);
+
 	/* Take the console out of text mode so fbcon stops repainting over us.
 	 * /dev/tty0 is the active console; KD_GRAPHICS is the standard "a
 	 * program owns the framebuffer now" signal. */
 	if (!quiet) {
-		tty_fd = open("/dev/tty0", O_RDWR);
+		tty_fd = open("/dev/tty0", O_RDWR | O_NOCTTY);
 		if (tty_fd < 0)
-			tty_fd = open("/dev/tty1", O_RDWR);
-		if (tty_fd >= 0) {
+			tty_fd = open("/dev/tty1", O_RDWR | O_NOCTTY);
+		if (tty_fd < 0 || ioctl(tty_fd, KDGETMODE, &previous_mode) < 0) {
+			fprintf(stderr, "fbdemo: get console mode: %s\n", strerror(errno));
+			status = 1;
+			goto out;
+		}
+		if (previous_mode != KD_GRAPHICS) {
 			if (ioctl(tty_fd, KDSETMODE, KD_GRAPHICS) < 0) {
-				fprintf(stderr, "fbdemo: KDSETMODE KD_GRAPHICS: %s\n",
-					strerror(errno));
-			} else {
-				graphics_taken = 1;
+				fprintf(stderr, "fbdemo: enter graphics mode: %s\n", strerror(errno));
+				status = 1;
+				goto out;
 			}
-		} else {
-			fprintf(stderr, "fbdemo: no console tty: %s\n",
-				strerror(errno));
+			changed_mode = 1;
 		}
 	}
-
-	/* Ctrl-C must not strand the panel in graphics mode. */
-	signal(SIGINT, on_signal);
-	signal(SIGTERM, on_signal);
-	signal(SIGHUP, on_signal);
 
 	gear_setup();
 
@@ -985,11 +969,13 @@ int main(int argc, char **argv)
 
 		if (lseek(fb_fd, 0, SEEK_SET) < 0 ||
 		    write(fb_fd, fb, frame_bytes) != (ssize_t)frame_bytes) {
-			fprintf(stderr, "fbdemo: write: %s\n", strerror(errno));
+			if (!stop_requested) {
+				fprintf(stderr, "fbdemo: framebuffer update failed\n");
+				status = 1;
+			}
 			break;
 		}
 
-		frame++;
 		frames_this_second++;
 
 		/* glxgears' own animation step: angle += 70 degrees per second,
@@ -1065,14 +1051,15 @@ int main(int argc, char **argv)
 			break;
 	}
 
-	restore_console();
-	if (!quiet && tty_fd >= 0) {
-		if (leave_graphics) {
-			ioctl(tty_fd, KDSETMODE, KD_GRAPHICS);
-			graphics_taken = 1;
-			printf("fbdemo: console left in graphics mode (-b)\n");
+out:
+	if (changed_mode) {
+		if (leave_graphics && !stop_requested && !status) {
+			puts("fbdemo: console left in graphics mode (-b)");
+		} else if (ioctl(tty_fd, KDSETMODE, previous_mode) < 0) {
+			fprintf(stderr, "fbdemo: restore console mode: %s\n", strerror(errno));
+			status = 1;
 		} else {
-			printf("fbdemo: console restored to text mode\n");
+			puts("fbdemo: console restored to text mode");
 		}
 	}
 	fflush(stdout);
@@ -1082,5 +1069,5 @@ int main(int argc, char **argv)
 		close(tty_fd);
 	close(fb_fd);
 
-	return 0;
+	return status;
 }

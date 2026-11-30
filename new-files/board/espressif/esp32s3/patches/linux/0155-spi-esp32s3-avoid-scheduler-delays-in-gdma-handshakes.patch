@@ -1,0 +1,129 @@
+Subject: [PATCH] spi: esp32s3: avoid scheduler delays in GDMA handshakes
+
+A 240x240 LCD frame at a requested 20 MHz takes about 630 ms, with
+most CPU time idle and about 20 ms per 3840-byte chunk. A delayed
+wake can turn the microsecond GDMA polls into scheduler round trips.
+Poll the FIFO and descriptor handshakes with a bounded busy delay.
+Keep the SPI interrupt completion path for the wire transfer.
+
+Expose cumulative timing for setup, prefill, SPI completion and
+descriptor checks so the board can separate the remaining overhead
+from the bus speed. Preserve the existing DMA status ABI.
+
+--- a/drivers/spi/spi-esp32.c
++++ b/drivers/spi/spi-esp32.c
+@@ -5,6 +5,7 @@
+ #include <linux/clk.h>
+ #include <linux/interrupt.h>
+ #include <linux/iopoll.h>
++#include <linux/ktime.h>
+ #include <linux/module.h>
+ #include <linux/of.h>
+ #include <linux/platform_device.h>
+@@ -146,6 +147,7 @@
+ 	int irq;
+ 	bool dma_failed;
+ 	u32 dma_chunks, dma_bytes, dma_errors;
++	u32 dma_sck_hz, dma_setup_us, dma_prefill_us, dma_wait_us, dma_finish_us;
+ 	u32 speed_hz;			/* bus speed configured in SPI_CLOCK_REG */
+ 	struct completion done;		/* wake-up from interrupt */
+ };
+@@ -399,6 +401,7 @@
+ 	u32 len = 0;
+ 
+ 	while (remaining) {
++		ktime_t started = ktime_get(), dma_started, ready, spi_done;
+ 		u32 chunk = min_t(u32, remaining, GDMA_MAX_BYTES);
+ 		u32 in_raw, out_raw;
+ 
+@@ -432,14 +435,17 @@
+ 		if (rx)
+ 			writel(((spi->dma_phys + GDMA_RX_DESC) & GDMA_LINK_ADDR) |
+ 			       GDMA_IN_START, spi->gdma + GDMA_IN_LINK);
++		dma_started = ktime_get();
+ 		writel(((spi->dma_phys + GDMA_TX_DESC) & GDMA_LINK_ADDR) |
+ 		       GDMA_OUT_START, spi->gdma + GDMA_OUT_LINK);
+ 		/* GDMA can prefill its 16-byte peripheral-side FIFO before
+ 		 * SPI starts clocking. OUT_DONE also covers short chunks
+-		 * already handed off to the SPI FIFO.
++		 * already handed off to the SPI FIFO. Keep this and the
++		 * descriptor completion polls bounded and non-sleeping.
++		 * The longer SPI transfer still waits on its IRQ.
+ 		 */
+ 		phase = "TX prefill";
+-		ret = readl_poll_timeout(spi->gdma + GDMA_OUT_STATUS, out_raw,
++		ret = readl_poll_timeout_atomic(spi->gdma + GDMA_OUT_STATUS, out_raw,
+ 			FIELD_GET(GDMA_OUT_FIFO_L3_COUNT, out_raw) >=
+ 				min_t(u32, len, GDMA_OUT_FIFO_L3_DEPTH) ||
+ 			(readl(spi->gdma + GDMA_OUT_RAW) &
+@@ -450,10 +456,12 @@
+ 		}
+ 		esp32_spi_write(spi, SPI_DMA_INT_ENA_REG,
+ 			SPI_TRANS_DONE_INT | SPI_DMA_FIFO_ERRORS);
++		ready = ktime_get();
+ 		phase = "SPI start/IRQ";
+ 		ret = esp32_spi_start_transfer(spi);
+ 		if (!ret && !wait_for_completion_timeout(&spi->done, HZ))
+ 			ret = -ETIMEDOUT;
++		spi_done = ktime_get();
+ 		esp32_spi_write(spi, SPI_DMA_INT_ENA_REG, 0);
+ 		/* Do not let an in-flight handler complete a later transaction. */
+ 		synchronize_irq(spi->irq);
+@@ -472,7 +480,7 @@
+ 		 * is not a multi-descriptor chain requiring OUT_TOTAL_EOF.
+ 		 */
+ 		phase = "TX descriptor done";
+-		ret = readl_poll_timeout(spi->gdma + GDMA_OUT_RAW, out_raw,
++		ret = readl_poll_timeout_atomic(spi->gdma + GDMA_OUT_RAW, out_raw,
+ 			out_raw & (GDMA_TX_DONE | GDMA_OUT_ERROR), 1, 1000);
+ 		if (ret || (out_raw & GDMA_OUT_ERROR)) {
+ 			ret = ret ? ret : -EIO;
+@@ -488,7 +496,7 @@
+ 		}
+ 		if (rx) {
+ 			phase = "RX EOF";
+-			ret = readl_poll_timeout(spi->gdma + GDMA_IN_RAW, in_raw,
++			ret = readl_poll_timeout_atomic(spi->gdma + GDMA_IN_RAW, in_raw,
+ 				in_raw & (GDMA_RX_EOF | GDMA_IN_ERROR), 1, 1000);
+ 			if (ret || (in_raw & GDMA_IN_ERROR)) {
+ 				ret = ret ? ret : -EIO;
+@@ -506,6 +514,15 @@
+ 		}
+ 		if (tx)
+ 			tx += len;
++		WRITE_ONCE(spi->dma_sck_hz, t->effective_speed_hz);
++		WRITE_ONCE(spi->dma_setup_us, spi->dma_setup_us +
++			   (u32)ktime_us_delta(dma_started, started));
++		WRITE_ONCE(spi->dma_prefill_us, spi->dma_prefill_us +
++			   (u32)ktime_us_delta(ready, dma_started));
++		WRITE_ONCE(spi->dma_wait_us, spi->dma_wait_us +
++			   (u32)ktime_us_delta(spi_done, ready));
++		WRITE_ONCE(spi->dma_finish_us, spi->dma_finish_us +
++			   (u32)ktime_us_delta(ktime_get(), spi_done));
+ 		WRITE_ONCE(spi->dma_chunks, spi->dma_chunks + 1);
+ 		WRITE_ONCE(spi->dma_bytes, spi->dma_bytes + len);
+ 		remaining -= len;
+@@ -678,8 +695,23 @@
+ }
+ static DEVICE_ATTR_RO(dma_status);
+ 
++/* Cumulative microseconds for successful chunks, modulo 2^32. */
++static ssize_t dma_timing_show(struct device *dev,
++			      struct device_attribute *attr, char *buf)
++{
++	struct spi_controller *host = container_of(dev, struct spi_controller, dev);
++	struct esp32_spi *spi = spi_controller_get_devdata(host);
++
++	return sysfs_emit(buf, "sck_hz=%u setup_us=%u prefill_us=%u wait_us=%u finish_us=%u\n",
++		READ_ONCE(spi->dma_sck_hz), READ_ONCE(spi->dma_setup_us),
++		READ_ONCE(spi->dma_prefill_us), READ_ONCE(spi->dma_wait_us),
++		READ_ONCE(spi->dma_finish_us));
++}
++static DEVICE_ATTR_RO(dma_timing);
++
+ static struct attribute *esp32_spi_attrs[] = {
+ 	&dev_attr_dma_status.attr,
++	&dev_attr_dma_timing.attr,
+ 	NULL,
+ };
+ ATTRIBUTE_GROUPS(esp32_spi);
